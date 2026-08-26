@@ -1,0 +1,18 @@
+# Node
+node_modules/
+lib/
+
+# Build
+dist/
+*.tsbuildinfo
+*.ps1
+
+# IDE
+.idea/
+.vs/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
