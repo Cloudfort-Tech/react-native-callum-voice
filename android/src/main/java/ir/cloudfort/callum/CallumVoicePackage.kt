@@ -1,6 +1,6 @@
 // Copyright Cloudfort. All Rights Reserved.
 
-package com.callumvoice
+package ir.cloudfort.callum
 
 import com.facebook.react.ReactPackage
 import com.facebook.react.bridge.NativeModule

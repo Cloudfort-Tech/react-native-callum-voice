@@ -177,7 +177,7 @@ export class VoiceClient {
         this.handleWebSocketConnected();
       };
 
-      this.ws.onmessage = (event: MessageEvent) => {
+      this.ws.onmessage = (event) => {
         if (typeof event.data === 'string') {
           this.handleTextMessage(event.data);
         } else if (event.data instanceof ArrayBuffer) {
@@ -185,8 +185,8 @@ export class VoiceClient {
         }
       };
 
-      this.ws.onclose = (event: CloseEvent) => {
-        this.handleClose(event.code, event.reason);
+      this.ws.onclose = (event) => {
+        this.handleClose(event.code ?? 1006, event.reason ?? '');
         this.handleDisconnect();
       };
 

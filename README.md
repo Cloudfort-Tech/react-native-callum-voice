@@ -70,7 +70,7 @@ callum-react-native/
 │   ├── build.gradle               # Android build config
 │   └── src/main/
 │       ├── AndroidManifest.xml    # Permissions
-│       └── java/com/callumvoice/
+│       └── java/ir/cloudfort/callum/
 │           ├── CallumVoiceModule.kt   # Native audio module
 │           └── CallumVoicePackage.kt  # Package registration
 ├── ios/
@@ -136,7 +136,7 @@ cd ios && pod install && cd ..
 In `MainApplication.kt`:
 
 ```kotlin
-import com.callumvoice.CallumVoicePackage
+import ir.cloudfort.callum.CallumVoicePackage
 
 override fun getPackages(): List<ReactPackage> {
     return listOf(
@@ -173,7 +173,7 @@ import { VoiceClient, createVoiceConfig } from 'callum-voice';
 // 1. Create config
 const config = createVoiceConfig({
   server: 'callem.cloudfort.ir',
-  apiKey: 'vc_live_0123456789abcdef0123456789abcdef',
+  apiKey: 'vc_token',
   peerId: 'user_123',
 });
 
@@ -236,7 +236,7 @@ export default function VoiceChatScreen() {
   useEffect(() => {
     const config = createVoiceConfig({
       server: 'callem.cloudfort.ir',
-      apiKey: 'vc_live_0123456789abcdef0123456789abcdef',
+      apiKey: 'vc_token',
       peerId: `user_${Date.now()}`,
     });
 
@@ -550,7 +550,7 @@ interface VoiceEventListener {
 
 ### Android (Kotlin)
 
-The Android native module at `android/src/main/java/com/callumvoice/CallumVoiceModule.kt` provides:
+The Android native module at `android/src/main/java/ir/cloudfort/callum/CallumVoiceModule.kt` provides:
 
 | Method | Description |
 |--------|-------------|

@@ -1,6 +1,6 @@
 {
-  "name": "callum-voice",
-  "version": "1.0.0",
+  "name": "@cloudfort/callum-voice",
+  "version": "0.0.4",
   "description": "Real-time voice chat SDK for React Native apps",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -45,3 +45,5 @@
   "react-native": "src/index.ts",
   "source": "src/index.ts"
 }
+
+
