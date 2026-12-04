@@ -1,154 +1,28 @@
-# Callum.Voice React Native SDK — Real-Time Voice Chat Library
+# Callum React Native SDK (`@cloudfort/react-native`)
 
-A **React Native plugin** for cross-platform real-time voice communication over a Go server (`phonil-opus`).  
-Works on **Android** and **iOS**.  
-All **microphone capture**, **audio playback**, **WebSocket connection**, **multi-peer audio mixing**, **speaking detection**, and **room management** logic is implemented in this plugin.
+Real-time voice chat for React Native apps on iOS and Android, speaking the
+**Callum protocol v2** to the hosted relay (`callem.cloudfort.ir`) or any
+self-hosted Go server. Audio capture, coding and playout run in native
+modules (Kotlin `AudioRecord`/`AudioTrack` + Concentus on Android, Swift
+`AVAudioEngine` on iOS); the TypeScript layer owns the control channel, the
+room lifecycle and the app-facing event surface.
 
----
-
-## Table of Contents
-
-- [Architecture](#architecture)
-- [File Structure](#file-structure)
-- [Communication Protocol](#communication-protocol)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Complete Example](#complete-example)
-- [API Reference](#api-reference)
-- [VoiceConfig](#voiceconfig)
-- [VoiceEventListener](#voiceeventlistener)
-- [Native Modules](#native-modules)
-- [Permissions](#permissions)
-- [Important Notes](#important-notes)
-
----
-
-## Architecture
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│            Callum.Voice React Native SDK                     │
-│                                                              │
-│  ┌─────────────────────┐     ┌──────────────────────────┐   │
-│  │   VoiceClient (TS)   │────▶│   Native Modules         │   │
-│  │                      │◀────│                          │   │
-│  │ • WebSocket (native) │     │  Android: AudioRecord/   │   │
-│  │ • Room Management    │     │         AudioTrack       │   │
-│  │ • Peer Tracking      │     │  iOS:     AVAudioEngine  │   │
-│  │ • Speaking Detection │     └──────────────────────────┘   │
-│  │ • Auto Reconnect     │                  ▲                 │
-│  └──────────┬───────────┘                  │                 │
-│             │ WebSocket (PCM 16-bit mono)  │                 │
-│             ▼                              │                 │
-│  ┌─────────────────────┐                   │                 │
-│  │   Go Server          │── PCM Audio ─────┘                 │
-│  │  (phonil-opus)       │                                    │
-│  └─────────────────────┘                                     │
-└──────────────────────────────────────────────────────────────┘
-```
-
-### Data Flow
-
-```
-  Microphone ──▶ NativeModule ──(Int16[])──▶ JS VoiceClient ──(WebSocket)──▶ Server
-  Speaker    ◀── NativeModule ◀──(Int16[])──◀ JS VoiceClient ◀──(WebSocket)──◀ Server
-```
-
----
-
-## File Structure
-
-```
-callum-react-native/
-├── src/
-│   ├── index.ts                   # Library exports
-│   ├── VoiceClientState.ts        # Connection state enum
-│   ├── VoiceConfig.ts             # Configuration interface
-│   ├── VoiceEventListener.ts      # Event callback interface
-│   └── VoiceClient.ts             # Core client logic
-├── android/
-│   ├── build.gradle               # Android build config
-│   └── src/main/
-│       ├── AndroidManifest.xml    # Permissions
-│       └── java/ir/cloudfort/callum/
-│           ├── CallumVoiceModule.kt   # Native audio module
-│           └── CallumVoicePackage.kt  # Package registration
-├── ios/
-│   ├── CallumVoiceModule.swift        # Native audio module
-│   ├── CallumVoiceModule-Bridging-Header.h  # ObjC bridge
-│   └── CallumVoiceBridge.m           # Bridge implementation
-├── callum-voice.podspec           # iOS CocoaPods spec
-├── package.json                   # npm package config
-├── tsconfig.json                  # TypeScript config
-└── README.md                      # This file
-```
-
----
-
-## Communication Protocol
-
-### WebSocket Connection
-```
-ws(s)://{server}/ws?room=__lobby__&peer={peerId}&api_key={apiKey}
-```
-
-### Binary Packet Format
-```
-┌──────────┬──────────┬──────────┬──────────┬──────────────┐
-│ RoomLen  │ RoomID   │ PeerLen  │ PeerID   │ PCM Audio    │
-│ (1 byte) │ (N bytes)│ (1 byte) │ (N bytes)│ (variable)   │
-└──────────┴──────────┴──────────┴──────────┴──────────────┘
-```
-
-### Audio Format
-- **PCM 16-bit signed integer**, mono, 48000 Hz
-- ~960 samples per 20ms frame (~768 kbps)
-
-### JSON Control Messages
-```json
-// Join room
-{"type": "join", "room": "room_id", "peer": "peer_id", "sampleRate": 48000}
-
-// UDP token (server → client)
-{"type": "udp_token", "token": "..."}
-```
-
----
-
-## Installation
-
-### 1. Install Package
+## Install
 
 ```bash
-npm install callum-voice
-# or
-yarn add callum-voice
+npm install @cloudfort/react-native
+# then run: cd ios && pod install
 ```
 
-### 2. iOS — Install Pods
+Android needs nothing else (autolinking registers `CallumVoicePackage`; the
+Gradle build pulls `io.github.jaredmdobson:concentus:1.0.2` for Opus). On
+React Native versions without autolinking, register the package manually in
+`MainApplication.kt` and add `pod 'callum-voice', :path => '../node_modules/@cloudfort/react-native'`
+to the Podfile.
 
-```bash
-cd ios && pod install && cd ..
-```
+### Permissions
 
-### 3. Android — Register Package
-
-In `MainApplication.kt`:
-
-```kotlin
-import ir.cloudfort.callum.CallumVoicePackage
-
-override fun getPackages(): List<ReactPackage> {
-    return listOf(
-        MainReactPackage(),
-        CallumVoicePackage()  // ← Add this
-    )
-}
-```
-
-### 4. Platform Permissions
-
-#### Android (`android/app/src/main/AndroidManifest.xml`)
+Android (`android/app/src/main/AndroidManifest.xml`):
 
 ```xml
 <uses-permission android:name="android.permission.INTERNET" />
@@ -156,517 +30,184 @@ override fun getPackages(): List<ReactPackage> {
 <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 ```
 
-#### iOS (`ios/Runner/Info.plist`)
+iOS (`Info.plist`):
 
 ```xml
 <key>NSMicrophoneUsageDescription</key>
 <string>This app needs microphone access for voice chat</string>
 ```
 
----
+The microphone runtime permission is requested by the app
+(`PermissionsAndroid` / `AVAudioApplication`); the SDK reports capture
+failures through `onError` / `onTransportDegraded` instead of crashing.
 
-## Quick Start
-
-```typescript
-import { VoiceClient, createVoiceConfig } from 'callum-voice';
-
-// 1. Create config
-const config = createVoiceConfig({
-  server: 'callem.cloudfort.ir',
-  apiKey: 'vc_token',
-  peerId: 'user_123',
-});
-
-// 2. Create client
-const client = new VoiceClient(config);
-
-// 3. Set listener
-client.setListener({
-  onConnected: () => console.log('Connected!'),
-  onPeerSpeaking: (peerId) => console.log(`${peerId} is speaking`),
-});
-
-// 4. Connect
-await client.connect();
-
-// 5. Join a room
-await client.joinRoom('game_room_1');
-
-// 6. Enable microphone
-await client.enableMic();
-```
-
----
-
-## Complete Example
+## Quick start
 
 ```tsx
-import React, { useEffect, useState, useRef, useCallback } from 'react';
-import {
-  View,
-  Text,
-  FlatList,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-} from 'react-native';
-import {
-  VoiceClient,
-  VoiceClientState,
-  VoiceEventListener,
-  createVoiceConfig,
-} from 'callum-voice';
+import { CallumClient } from '@cloudfort/react-native';
 
-const STATE_LABELS: Record<VoiceClientState, string> = {
-  [VoiceClientState.Disconnected]: 'Disconnected',
-  [VoiceClientState.Connecting]: 'Connecting...',
-  [VoiceClientState.Connected]: 'Connected',
-  [VoiceClientState.InRoom]: 'In Room',
-  [VoiceClientState.Reconnecting]: 'Reconnecting...',
-};
-
-export default function VoiceChatScreen() {
-  const clientRef = useRef<VoiceClient | null>(null);
-  const [state, setState] = useState<VoiceClientState>(VoiceClientState.Disconnected);
-  const [peers, setPeers] = useState<string[]>([]);
-  const [speakingPeers, setSpeakingPeers] = useState<Set<string>>(new Set());
-  const [micEnabled, setMicEnabled] = useState(false);
-  const [speakerEnabled, setSpeakerEnabled] = useState(false);
-
-  useEffect(() => {
-    const config = createVoiceConfig({
-      server: 'callem.cloudfort.ir',
-      apiKey: 'vc_token',
-      peerId: `user_${Date.now()}`,
-    });
-
-    const client = new VoiceClient(config);
-    clientRef.current = client;
-
-    const listener: VoiceEventListener = {
-      onConnected: () => console.log('Connected'),
-      onDisconnected: () => {
-        setPeers([]);
-        setSpeakingPeers(new Set());
-      },
-      onReconnecting: (attempt) => console.log(`Reconnecting #${attempt}`),
-      onAuthFailed: (reason) => Alert.alert('Auth Failed', reason),
-      onRoomJoined: (roomId) => console.log(`Joined ${roomId}`),
-      onRoomLeft: () => {
-        setPeers([]);
-        setSpeakingPeers(new Set());
-      },
-      onPeerJoined: (peerId) => setPeers(prev => [...prev, peerId]),
-      onPeerLeft: (peerId) => {
-        setPeers(prev => prev.filter(p => p !== peerId));
-        setSpeakingPeers(prev => {
-          const next = new Set(prev);
-          next.delete(peerId);
-          return next;
-        });
-      },
-      onPeerSpeaking: (peerId) =>
-        setSpeakingPeers(prev => new Set(prev).add(peerId)),
-      onPeerStopped: (peerId) =>
-        setSpeakingPeers(prev => {
-          const next = new Set(prev);
-          next.delete(peerId);
-          return next;
-        }),
-      onMicEnabled: () => setMicEnabled(true),
-      onMicDisabled: () => setMicEnabled(false),
-      onSpeakerEnabled: () => setSpeakerEnabled(true),
-      onSpeakerDisabled: () => setSpeakerEnabled(false),
-      onError: (error) => Alert.alert('Voice Error', error.message),
-      onStateChanged: (newState) => setState(newState),
-    };
-
-    client.setListener(listener);
-    client.connect().then(() => client.joinRoom('game_room_1'));
-
-    return () => {
-      client.dispose();
-      clientRef.current = null;
-    };
-  }, []);
-
-  const handleToggleMic = useCallback(async () => {
-    const client = clientRef.current;
-    if (!client) return;
-    if (micEnabled) {
-      client.disableMic();
-    } else {
-      await client.enableMic();
-    }
-  }, [micEnabled]);
-
-  const handleToggleSpeaker = useCallback(() => {
-    const client = clientRef.current;
-    if (!client) return;
-    if (speakerEnabled) {
-      client.disableSpeaker();
-    } else {
-      client.enableSpeaker();
-    }
-  }, [speakerEnabled]);
-
-  return (
-    <View style={styles.container}>
-      {/* Status Bar */}
-      <View style={styles.statusBar}>
-        <Text style={styles.statusText}>{STATE_LABELS[state]}</Text>
-      </View>
-
-      {/* Controls */}
-      <View style={styles.controls}>
-        <TouchableOpacity
-          style={[styles.button, micEnabled && styles.buttonActive]}
-          onPress={handleToggleMic}
-        >
-          <Text style={styles.buttonText}>
-            {micEnabled ? '🎤 Mute' : '🎤 Unmute'}
-          </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.button, speakerEnabled && styles.buttonActive]}
-          onPress={handleToggleSpeaker}
-        >
-          <Text style={styles.buttonText}>
-            {speakerEnabled ? '🔊 Speaker Off' : '🔇 Speaker On'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Peers List */}
-      <FlatList
-        data={peers}
-        keyExtractor={(item) => item}
-        renderItem={({ item }) => {
-          const isSpeaking = speakingPeers.has(item);
-          return (
-            <View style={styles.peerRow}>
-              <Text style={styles.peerIcon}>{isSpeaking ? '🟢' : '⚪'}</Text>
-              <View style={styles.peerInfo}>
-                <Text style={styles.peerName}>{item}</Text>
-                <Text style={styles.peerStatus}>
-                  {isSpeaking ? 'Speaking...' : 'Silent'}
-                </Text>
-              </View>
-            </View>
-          );
-        }}
-        ListEmptyComponent={
-          <Text style={styles.emptyText}>No peers in room</Text>
-        }
-      />
-    </View>
-  );
-}
-
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#1a1a2e' },
-  statusBar: {
-    padding: 16,
-    backgroundColor: '#16213e',
-    alignItems: 'center',
-  },
-  statusText: { color: '#e94560', fontSize: 18, fontWeight: 'bold' },
-  controls: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    padding: 16,
-    gap: 16,
-  },
-  button: {
-    paddingHorizontal: 24,
-    paddingVertical: 12,
-    backgroundColor: '#0f3460',
-    borderRadius: 8,
-  },
-  buttonActive: { backgroundColor: '#e94560' },
-  buttonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  peerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#16213e',
-  },
-  peerIcon: { fontSize: 24, marginRight: 12 },
-  peerInfo: { flex: 1 },
-  peerName: { color: '#fff', fontSize: 16, fontWeight: '500' },
-  peerStatus: { color: '#888', fontSize: 13 },
-  emptyText: { color: '#888', textAlign: 'center', marginTop: 40, fontSize: 16 },
-});
+const client = new CallumClient('vc_live_YOUR_API_KEY');
+await client.joinRoom('game-lobby');
 ```
 
----
+`new CallumClient(apiKey)` needs nothing else: the relay defaults to
+`callem.cloudfort.ir` over `wss://`, a peer id is generated per session, and
+protocol v2 is enabled. `joinRoom` connects first when the client is offline.
+The second argument accepts any `VoiceConfig` override (custom `peerId`,
+`server`, `useTls: false` for a LAN dev server, Opus/noise-gate/spatial knobs).
 
-## API Reference
-
-### VoiceClient
-
-The main class for managing voice connections.
-
-#### Constructor
-
-```typescript
-new VoiceClient(config: VoiceConfig)
+```tsx
+await client.enableMic();                    // start transmitting
+client.setPeerPosition(3, 0, -2, 1);         // move in the 3D field
+client.on('peer-speaking', (id) => …);       // see Events below
+client.on('latency', (us) => …);             // measured round trip
+await client.leaveRoom();
+client.dispose();
 ```
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `config` | `VoiceConfig` | Connection and audio configuration |
+## React hook
 
-#### Properties
+```tsx
+import { useCallumClient } from '@cloudfort/react-native';
 
-| Property | Type | Description |
-|----------|------|-------------|
-| `state` | `VoiceClientState` | Current connection state (read-only) |
-| `isConnected` | `boolean` | Whether connected to server |
-| `isInRoom` | `boolean` | Whether joined a room |
-| `isMicEnabled` | `boolean` | Whether microphone is active |
-| `isSpeakerEnabled` | `boolean` | Whether speaker output is active |
-| `currentRoomId` | `string \| null` | Current room ID |
-| `peerIds` | `string[]` | List of peer IDs in the current room |
-
-#### Methods
-
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `setListener(listener)` | `void` | Set the event listener |
-| `connect()` | `Promise<void>` | Connect to the voice server |
-| `disconnect()` | `void` | Disconnect from the server |
-| `joinRoom(roomId)` | `Promise<void>` | Join a voice room |
-| `leaveRoom()` | `Promise<void>` | Leave the current room |
-| `enableMic()` | `Promise<void>` | Enable microphone (must be in room) |
-| `disableMic()` | `void` | Disable microphone |
-| `toggleMic()` | `Promise<boolean>` | Toggle mic, returns new state |
-| `enableSpeaker()` | `void` | Enable speaker output |
-| `disableSpeaker()` | `void` | Disable speaker output |
-| `toggleSpeaker()` | `boolean` | Toggle speaker, returns new state |
-| `isPeerSpeaking(peerId)` | `boolean` | Check if a specific peer is speaking |
-| `getPeerSpeakingInfo(peerId)` | `{speaking, rms}` | Get peer speaking state with RMS level |
-| `sendAudio(samples)` | `void` | Send captured audio to server (from native) |
-| `dispose()` | `void` | Cleanup and release resources |
-
----
-
-## VoiceConfig
-
-Configuration for connecting to the voice chat service.
-
-```typescript
-interface VoiceConfig {
-  server: string;
-  apiKey: string;
-  peerId: string;
-  useTls?: boolean;
-  sampleRate: number;
-  autoReconnect: boolean;
-  maxReconnectAttempts: number;
-  reconnectDelayMs: number;
-  echoCancellation: boolean;
-  noiseSuppression: boolean;
-  autoGainControl: boolean;
+function VoiceRoom() {
+  const { client, snapshot, joinRoom, toggleMic } =
+    useCallumClient('vc_live_YOUR_API_KEY');
+  // snapshot: { state, isConnected, isInRoom, peers, speakingPeers,
+  //             latencyMicros, transport, codec, degradedReason, … }
+  return <>{snapshot.peers.join(', ')}</>;
 }
 ```
 
-### createVoiceConfig Helper
+`useCallumClient` owns the client for the component lifetime: it creates it
+once, re-renders on every client event and disposes it on unmount.
 
-```typescript
-function createVoiceConfig(overrides: Partial<VoiceConfig>): VoiceConfig
+## API surface
+
+| Export | What |
+| --- | --- |
+| `CallumClient` | Zero-config facade (above): lifecycle, rooms, mic/speaker, spatial, `on()/off()` events, state getters. |
+| `VoiceClient` | Full client used by `CallumClient` — takes a `VoiceConfig`, exposes `setListener(VoiceEventListener)`, the same room/mic/speaker/spatial methods, plus `isProtocolV2`, `latencyMicros`, `packetsLost`, `framesConcealed`, `usingInbandFec`, `microphoneLevel`, `transport`, `codec`, `degradedReason`. |
+| `createVoiceConfig`, `VoiceConfig` | Typed configuration with defaults (48 kHz, Opus 20 ms/24 kbps + FEC, UDP plane, spatial, noise gate). |
+| `VoiceClientState`, `VoiceEventListener` | State enum and the callback interface. |
+| `CallumProtocol` | The v2 wire codec (`encode`, `tryDecode`, `clampId`, base64 bridge helpers). |
+| `useCallumClient` | React hook managing a `CallumClient`. |
+
+Events (`client.on(event, handler)`): `connected`, `disconnected`,
+`reconnecting`, `auth-failed`, `room-joined`, `room-left`, `peer-joined`,
+`peer-left`, `peer-speaking`, `peer-stopped`, `peer-moved`, `mic-enabled`,
+`mic-disabled`, `speaker-enabled`, `speaker-disabled`, `state-changed`,
+`transport-degraded`, `codec-changed`, `latency`, `error`.
+
+## Protocol v2 wire format
+
+Identical framing over UDP datagrams and inside WebSocket binary frames
+(byte-verified against the Go relay; the server suite, the Java JUnit suite,
+the web SDK tests and `scripts/test-framing.cjs` assert the same vectors):
+
+```
+[1B magic 0xCF][1B version 0x02][1B type][1B roomLen][room utf8][1B peerLen][peer utf8][payload]
+audio payload: [4B big-endian seq][Opus packet | int16-LE mono PCM]
+types: 01 handshake, 02 audio, 03 spatial, 04 ping, 05 pong, 06 bye, 07 ack, 08 error
 ```
 
-Creates a `VoiceConfig` with sensible defaults, merged with your overrides.
+Room/peer ids travel as raw UTF-8 (never ASCII-folded) clamped to 255 bytes on
+a code-point boundary, so a Persian room id keys the same room here as on the
+relay and every other SDK.
 
-| Property | Type | Default | Description |
-|----------|------|---------|-------------|
-| `server` | `string` | `''` | Server address (e.g. `"callem.cloudfort.ir"`). Do NOT include scheme or port. |
-| `apiKey` | `string` | `''` | API key from account registration (format: `vc_live_...`) |
-| `peerId` | `string` | `''` | Unique identifier for this peer/user |
-| `useTls` | `boolean?` | `undefined` | Use WSS instead of WS. Auto-detected when undefined. |
-| `sampleRate` | `number` | `48000` | Audio sample rate in Hz |
-| `autoReconnect` | `boolean` | `true` | Automatically reconnect on disconnect |
-| `maxReconnectAttempts` | `number` | `5` | Maximum reconnection attempts |
-| `reconnectDelayMs` | `number` | `2000` | Delay between reconnection attempts (ms) |
-| `echoCancellation` | `boolean` | `true` | Enable platform echo cancellation |
-| `noiseSuppression` | `boolean` | `true` | Enable platform noise suppression |
-| `autoGainControl` | `boolean` | `true` | Enable platform automatic gain control |
+The control channel additionally sends `hello`/`join` with `proto: 2`, JSON
+`ping`/`pong` with `ts_ns`, and `{"type":"stats","rtt_us":…}` after each
+measured round trip (throttled to ~1/2 s, both planes). That stats message is
+the only way the relay records a WebSocket peer's latency — without it the
+live dashboard's latency column stays empty for this peer.
 
----
+### Tests
 
-## VoiceEventListener
-
-Interface for receiving voice client events. All methods are optional.
-
-```typescript
-interface VoiceEventListener {
-  onConnected?(): void;
-  onDisconnected?(): void;
-  onReconnecting?(attempt: number): void;
-  onAuthFailed?(reason: string): void;
-  onRoomJoined?(roomId: string): void;
-  onRoomLeft?(roomId: string): void;
-  onPeerJoined?(peerId: string): void;
-  onPeerLeft?(peerId: string): void;
-  onPeerSpeaking?(peerId: string): void;
-  onPeerStopped?(peerId: string): void;
-  onMicEnabled?(): void;
-  onMicDisabled?(): void;
-  onSpeakerEnabled?(): void;
-  onSpeakerDisabled?(): void;
-  onError?(error: Error): void;
-  onStateChanged?(newState: VoiceClientState): void;
-}
+```bash
+npm test
+# = node scripts/test-framing.cjs   (Go-suite hex vectors, Persian ids,
+#                                    255-byte code-point clamp, base64 bridge)
+# + node scripts/test-client.cjs    (published snippet end-to-end against a
+#                                    stub react-native/WebSocket: defaults,
+#                                    wss URL, hello/join proto 2, udp_token,
+#                                    throttled stats, codec honesty)
 ```
 
-### Events
+Both run on plain Node — no device needed.
 
-| Method | Parameters | Description |
-|--------|-----------|-------------|
-| `onConnected` | — | Connection established |
-| `onDisconnected` | — | Connection lost |
-| `onReconnecting` | `attempt` — current attempt number | Reconnection in progress |
-| `onAuthFailed` | `reason` — failure description | Authentication failed |
-| `onRoomJoined` | `roomId` — joined room ID | Successfully joined a room |
-| `onRoomLeft` | `roomId` — left room ID | Left a room |
-| `onPeerJoined` | `peerId` — new peer's ID | A peer joined the room |
-| `onPeerLeft` | `peerId` — departing peer's ID | A peer left the room |
-| `onPeerSpeaking` | `peerId` — speaking peer's ID | Peer started speaking |
-| `onPeerStopped` | `peerId` — silent peer's ID | Peer stopped speaking |
-| `onMicEnabled` | — | Microphone enabled |
-| `onMicDisabled` | — | Microphone disabled |
-| `onSpeakerEnabled` | — | Speaker output enabled |
-| `onSpeakerDisabled` | — | Speaker output disabled |
-| `onError` | `error` — Error object | An error occurred |
-| `onStateChanged` | `newState` — VoiceClientState | Connection state changed |
+## Codec reality (read this before claiming Opus on iOS)
 
----
+| Platform | Transmit codec | Why |
+| --- | --- | --- |
+| Android | **Opus** (48 kHz mono, in-band FEC, DTX, loss-based bitrate via **Concentus**, the pure-Java libopus port) | Real Opus on every device; if an app strips the Concentus dependency the SDK falls back to PCM16 inside v2 framing and says so through `transport-degraded`. |
+| iOS | **PCM16 inside v2 framing**, announced as `pcm16` to the relay | Apple ships no public Opus encoder/decoder and this pod deliberately does not link libopus or fake a codec. `getConstants().OPUS_AVAILABLE` reports the truth. |
 
-## Native Modules
+**iOS Opus seam:** `ios/CallumOpusSeam.swift` defines
+`CallumOpusCodec` (encode/decode/reset) and the `CallumOpusSeam.codec` holder.
+Vendor libopus into the app (e.g. an opus CocoaPods), implement the protocol
+over it, and assign the seam once at launch — the module then negotiates
+`opus` and both planes carry Opus. With no seam installed and a room pinned to
+`opus`, the SDK **does not** transmit corrupt audio: it stays quiet, drops
+inbound Opus rather than playing it as noise, and fires
+`onTransportDegraded` exactly once per room.
 
-### Android (Kotlin)
+## Architecture notes
 
-The Android native module at `android/src/main/java/ir/cloudfort/callum/CallumVoiceModule.kt` provides:
-
-| Method | Description |
-|--------|-------------|
-| `startAudioCapture()` | Start microphone recording via `AudioRecord` |
-| `stopAudioCapture()` | Stop microphone recording |
-| `startAudioPlayback()` | Start audio playback via `AudioTrack` |
-| `stopAudioPlayback()` | Stop audio playback |
-| `enqueuePeerAudio(peerId, samples)` | Write PCM samples to AudioTrack |
-| `setSpeakerphoneOn(on)` | Route audio to speaker/earpiece |
-| `configureAudioSession()` | Set `MODE_IN_COMMUNICATION` |
-
-**Events sent to JavaScript:**
-- `onAudioCaptured` — Int16 array of captured PCM samples
-- `onAudioError` — Error message string
-
-### iOS (Swift)
-
-The iOS native module at `ios/CallumVoiceModule.swift` provides:
-
-| Method | Description |
-|--------|-------------|
-| `startAudioCapture()` | Start microphone capture via `AVAudioEngine` |
-| `stopAudioCapture()` | Stop microphone capture |
-| `startAudioPlayback()` | Start audio playback via `AVAudioEngine` |
-| `stopAudioPlayback()` | Stop audio playback |
-| `enqueuePeerAudio(peerId, samples)` | Schedule PCM buffer for playback |
-| `setSpeakerphoneOn(on)` | Override output audio port |
-| `configureAudioSession()` | Configure `AVAudioSession` for voice chat |
-
-**Events sent to JavaScript:**
-- `onAudioCaptured` — Int16 array of captured PCM samples
-- `onAudioError` — Error message string
-
----
-
-## Permissions
-
-### Android
-
-| Permission | Required | Description |
-|-----------|----------|-------------|
-| `INTERNET` | Yes | WebSocket connection to server |
-| `RECORD_AUDIO` | Yes | Microphone capture |
-| `MODIFY_AUDIO_SETTINGS` | Yes | Audio routing control |
-| `ACCESS_NETWORK_STATE` | Recommended | Network change detection |
-
-Request at runtime:
-```typescript
-import { PermissionsAndroid } from 'react-native';
-
-const granted = await PermissionsAndroid.request(
-  PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
-  { title: 'Microphone', message: 'Needed for voice chat' }
-);
+```
+App ──▶ CallumClient / VoiceClient (TS)
+          │  control: wss://{server}/ws?room=__lobby__&peer=…&api_key=…&proto=2…
+          │  audio:   authenticated UDP (from the relay's udp_token),
+          │           same v2 frames over the WS as fallback carriage
+          ▼
+        Native module "CallumVoice"
+          Android: AudioRecord/AudioTrack, Concentus Opus, NoiseGate,
+                   SpatialField, UDP channel (CallumProtocol.kt)
+          iOS:     AVAudioEngine capture (voice processing: AEC/NS),
+                   stereo mixer playout, NoiseGate, SpatialField,
+                   Network.framework UDP (CallumProtocol.swift)
 ```
 
-### iOS
+Binary audio never round-trips through JS in v2: capture → encode → UDP/WS
+happens on native threads; inbound WS frames are handed to native as base64
+(`deliverWsFrame`) and the native→JS channel carries only events (peers,
+levels, RTT, stats). Room/peer ids in v2 frames are clamped to 255 UTF-8 bytes
+on both planes.
 
-| Key | Required | Description |
-|-----|----------|-------------|
-| `NSMicrophoneUsageDescription` | Yes | Microphone access reason |
+### New architecture (Fabric / TurboModules)
 
----
+The native modules use the classic bridge API (`RCT_EXTERN_MODULE` on iOS,
+`ReactContextBaseJavaModule` on Android). They run under the React Native
+**new architecture via the interop layer**, which is enabled by default on
+RN 0.74+; this package does not yet ship hand-written TurboModule
+specs/codegen. If your app disables the interop layer, the JS side degrades
+gracefully (`onTransportDegraded` with "native audio module unavailable") but
+there is no audio on device.
 
-## Important Notes
+## Latency
 
-### Connection Flow
-1. Create `VoiceConfig` with server, API key, and peer ID
-2. Create `VoiceClient` with config
-3. Set a `VoiceEventListener`
-4. Call `connect()` — establishes WebSocket connection
-5. Call `joinRoom(roomId)` — joins a voice room
-6. Call `enableMic()` — starts sending audio
-7. Call `enableSpeaker()` — starts receiving audio
+"Ultra-low latency" on the product page refers to the UDP data plane
+(no TCP head-of-line blocking) plus 20 ms Opus frames on Android. The
+`latencyMicros` getter is a **measured** ping/pong RTT (UDP plane and control
+socket), never an estimate, and is reported to the relay so the dashboard
+shows real numbers. A commonly quoted "~5 ms" is transport RTT, not
+voice-in-to-voice-out: with 20 ms frames and jitter buffering, end-to-end
+speech delay on mobile is tens of milliseconds.
 
-### Audio Format
-- **PCM 16-bit signed integer**, mono, 48000 Hz
-- 960 samples per 20ms frame
-- ~768 kbps bandwidth per peer
+## What still needs a real device to confirm
 
-### Speaking Detection
-- RMS threshold: **0.012** (normalized)
-- Check interval: **80ms**
-- Window: last **480 samples** (~10ms at 48kHz)
+No Xcode, Android device/emulator or `pod install` was available during this
+port, so beyond the Node suites above, these are **hand-checked only** and
+must be confirmed by a device build:
 
-### Ring Buffer
-- Capacity: **96,000 samples** (~2 seconds at 48kHz)
-- Oldest data is overwritten when full
-
-### Auto-Reconnect
-- Saves current room and mic state before disconnect
-- Attempts reconnection up to `maxReconnectAttempts` times
-- Restores room and mic state on successful reconnection
-- Delay between attempts: `reconnectDelayMs` (default 2000ms)
-
-### Authentication
-- API key format: `vc_live_` followed by 32 hex characters
-- Sent as query parameter in WebSocket URL
-- Auth failures return close code `1008` or `4001`
-
-### Multi-Peer Audio Mixing
-- Volume scaling: `min(1.0, 0.8 / peerCount)`
-- Prevents clipping when multiple peers speak simultaneously
-
-### Thread Safety
-- WebSocket events handled on the JS thread
-- Native audio capture/playback on dedicated threads
-- Peer state managed in JS single-threaded context
-
-### Cleanup
-- Always call `dispose()` when done to release resources
-- `disconnect()` disables auto-reconnect before cleaning up
-- Native audio resources are released in `onCatalystInstanceDestroy` / `deinit`
-
----
+1. iOS: `pod install` resolves `callum-voice.podspec` (name must match the
+   file name), Swift 5.5 compile of `ios/*.swift`, AVAudioEngine
+   voice-processing I/O on a real device (simulator mic is unreliable).
+2. Android: Gradle build with the Concentus dependency, `AudioRecord` capture
+   at 48 kHz with VOICE_COMMUNICATION effects, `AudioTrack` stereo playout.
+3. Live interop against the Go relay: UDP hole/timing under mobile NAT,
+   handshake→ack latency, and cross-talk with the web/Unity/.NET/Java SDKs in
+   one room (opus Android↔pcm16 iOS is two rooms by design: rooms pin a codec).
 
 ## License
 
-Copyright © Cloudfort. All Rights Reserved.
+MIT — Cloudfort.

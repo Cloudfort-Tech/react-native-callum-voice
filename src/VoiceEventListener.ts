@@ -63,4 +63,21 @@ export interface VoiceEventListener {
 
   /** Connection state changed */
   onStateChanged?(newState: VoiceClientState): void;
+
+  /**
+   * The v2 upgrade or the UDP data plane did not come up; audio keeps flowing
+   * over the WebSocket control channel in the same v2 framing (or the room
+   * pinned a codec this platform cannot carry, e.g. iOS without libopus).
+   * Mirrors VoiceEventListener.onTransportDegraded on Java/.NET.
+   */
+  onTransportDegraded?(reason: string): void;
+
+  /** The room's negotiated codec changed ("opus" or "pcm16"). */
+  onCodecChanged?(codec: string): void;
+
+  /** A fresh round-trip measurement, in microseconds. */
+  onLatencyMeasured?(latencyMicros: number): void;
+
+  /** A remote peer reported a new position in the spatial field. */
+  onPeerMoved?(peerId: string, x: number, y: number, z: number): void;
 }

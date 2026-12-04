@@ -12,7 +12,9 @@ android {
     compileSdkVersion safeExtGet('compileSdkVersion', 34)
 
     defaultConfig {
-        minSdkVersion safeExtGet('minSdkVersion', 21)
+        // AudioTrack.Builder().setAudioAttributes + AudioTrack.setPreferredDevice
+        // (spatial routing) and Context.checkSelfPermission are API 23.
+        minSdkVersion safeExtGet('minSdkVersion', 23)
         targetSdkVersion safeExtGet('targetSdkVersion', 34)
     }
 
@@ -35,4 +37,10 @@ android {
 dependencies {
     implementation "com.facebook.react:react-android:+"
     implementation "org.jetbrains.kotlin:kotlin-stdlib:+"
+    // Concentus is the pure-Java libopus port used by the Java/.NET/Unity SDKs:
+    // in-band FEC, DTX and the loss estimate reach the encoder on every device,
+    // which Android's MediaCodec Opus path cannot do (it hard-codes OPUS_SET_DTX(0)
+    // and never sets FEC). If an app strips it, the SDK degrades to PCM in v2.
+    implementation "io.github.jaredmdobson:concentus:1.0.2"
+    implementation "androidx.annotation:annotation:1.7.1"
 }

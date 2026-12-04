@@ -1,12 +1,13 @@
 {
-  "name": "@cloudfort/callum-voice",
-  "version": "0.0.4",
-  "description": "Real-time voice chat SDK for React Native apps",
+  "name": "@cloudfort/react-native",
+  "version": "0.0.1",
+  "description": "Real-time voice chat SDK for React Native apps (Callum protocol v2)",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "prepare": "tsc"
+    "prepare": "tsc",
+    "test": "node scripts/test-framing.cjs && node scripts/test-client.cjs"
   },
   "keywords": [
     "react-native",
@@ -14,15 +15,19 @@
     "voice",
     "realtime",
     "audio",
-    "webrtc",
+    "opus",
+    "udp",
     "websocket"
   ],
   "author": "Cloudfort",
   "license": "MIT",
-  "homepage": "https://cloudfort.ir",
+  "homepage": "https://github.com/Cloudfort-Tech/react-native-callum-voice",
   "repository": {
     "type": "git",
-    "url": "https://github.com/cloudfort/callum-voice.git"
+    "url": "https://github.com/Cloudfort-Tech/react-native-callum-voice"
+  },
+  "bugs": {
+    "url": "https://github.com/Cloudfort-Tech/react-native-callum-voice/issues"
   },
   "peerDependencies": {
     "react": ">=17.0.0",
