@@ -21,6 +21,9 @@
   ],
   "author": "Cloudfort",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "homepage": "https://github.com/Cloudfort-Tech/react-native-callum-voice",
   "repository": {
     "type": "git",

@@ -1,11 +1,11 @@
-require_relative '../node_modules/react-native/scripts/react_native_pods'
-require_relative '../node_modules/@react-native-community/cli-platform-ios/native_modules'
-
 Pod::Spec.new do |s|
   s.name         = "callum-voice"
-  # Kept in lock-step with package.json (@cloudfort/react-native 0.0.1) — one
+  # Kept in lock-step with package.json (@cloudfort/react-native 0.1.0) — one
   # release train for JS and native. Autolinking resolves this pod by the
   # podspec file sitting in the package root, so name == file name stays.
+  # No require_relative of the app's react_native_pods here: this file is
+  # evaluated from node_modules/@cloudfort/react-native/, where that path does
+  # not exist, so requiring it made `pod install` fail with a LoadError.
   s.version      = "0.1.0"
   s.summary      = "Real-time voice chat SDK for React Native (Callum protocol v2)"
   s.description  = <<-DESC
