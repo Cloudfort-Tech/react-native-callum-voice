@@ -39,7 +39,12 @@ const rnStub = {
   NativeModules: {
     CallumVoice: {
       configureSession: (p) => { nativeCalls.push(['configureSession', p]); return Promise.resolve(); },
-      setUdpTarget: (h, pt, t) => { nativeCalls.push(['setUdpTarget', h, pt, t]); return Promise.resolve(); },
+      // 'tk-fail' stands in for a native bind that rejects: transportMode 'udp'
+      // must report that loudly instead of degrading silently.
+      setUdpTarget: (h, pt, t) => {
+        nativeCalls.push(['setUdpTarget', h, pt, t]);
+        return t === 'tk-fail' ? Promise.reject(new Error('bind refused by native')) : Promise.resolve();
+      },
       setRoomCodec: (c) => { nativeCalls.push(['setRoomCodec', c]); return Promise.resolve(); },
       startCapture: () => Promise.resolve(),
       stopCapture: () => Promise.resolve(),
@@ -186,6 +191,111 @@ check('named export CallumClient is a class',
   const afterThrottle = ws.sent
     .filter((m) => typeof m === 'string' && m.includes('"stats"')).length;
   check('stats throttled to about one per 2 s', afterThrottle === 1);
+
+  // ── transportMode: the one-variable UDP/TCP data-plane switch ────────
+  // 'auto' binds on an issued udp_token (default, today's behaviour),
+  // 'websocket' never binds, 'udp' requires the channel and refuses to carry
+  // audio over the control socket while it is down. udpHostOverride /
+  // udpPortOverride pin the endpoint over the relay-advertised one (the hosted
+  // control plane is a domain behind an HTTP reverse proxy, which cannot carry
+  // UDP; the raw IP answers instead).
+
+  const udpTokenMsg = (token, host, port) => JSON.stringify({
+    type: 'udp_token', token, host, port, proto: 2, room_codec: 'opus', expires_in: 300,
+  });
+  const bindCalls = () => nativeCalls.filter((c) => c[0] === 'setUdpTarget').length;
+  const lastSocket = () => FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+
+  // Factory construction ("a different object construction").
+  const factoryUdp = lib.CallumClient.overUdp('vc_live_KEY');
+  const factoryWs = lib.CallumClient.overWebSocket('vc_live_KEY');
+  check('CallumClient.overUdp constructs a udp-mode client',
+    factoryUdp.config.transportMode === 'udp' && factoryUdp.transportMode === 'udp');
+  check('CallumClient.overWebSocket constructs a websocket-mode client',
+    factoryWs.config.transportMode === 'websocket' && factoryWs.transportMode === 'websocket');
+  check('CallumClient.withTransport covers every mode',
+    lib.CallumClient.withTransport('k', 'auto').transportMode === 'auto' &&
+    lib.CallumClient.withTransport('k', 'udp').transportMode === 'udp' &&
+    lib.CallumClient.withTransport('k', 'websocket').transportMode === 'websocket');
+  check('default transportMode is auto', client.config.transportMode === 'auto');
+
+  // (1) websocket mode: an issued udp_token must NOT reach the native binder.
+  const bindsBeforeWs = bindCalls();
+  const wsModeClient = new lib.CallumClient('vc_live_KEY', { transportMode: 'websocket' });
+  await wsModeClient.joinRoom('ws-mode-room');
+  lastSocket().onmessage({ data: udpTokenMsg('tk-ws-mode', 'callem.cloudfort.ir', 27015) });
+  check('websocket mode ignores a udp_token push (no native bind call)',
+    bindCalls() === bindsBeforeWs, 'binds=' + bindCalls());
+  check('websocket mode still negotiates v2 and the room codec',
+    wsModeClient.isProtocolV2 && wsModeClient.codec === 'opus' &&
+    wsModeClient.transport === 'websocket');
+
+  // (2) auto mode: the first issued token binds, on the advertised endpoint.
+  const bindsBeforeAuto = bindCalls();
+  const autoClient = new lib.CallumClient('vc_live_KEY');
+  await autoClient.joinRoom('auto-mode-room');
+  lastSocket().onmessage({ data: udpTokenMsg('tk-auto', 'callem.cloudfort.ir', 27017) });
+  check('auto mode binds on the first udp_token',
+    bindCalls() === bindsBeforeAuto + 1 &&
+    nativeCalls.some((c) => c[0] === 'setUdpTarget' && c[3] === 'tk-auto' &&
+      c[1] === 'callem.cloudfort.ir' && c[2] === 27017),
+    autoClient.udpEndpoint);
+
+  // (3) udp mode + overrides: the pinned endpoint beats the advertised one, and
+  // while no UDP channel is up, audio frames never go out over the socket.
+  const pinnedClient = new lib.CallumClient('vc_live_KEY', {
+    transportMode: 'udp', udpHostOverride: '194.62.43.188', udpPortOverride: 1111,
+  });
+  const pinnedErrors = [];
+  pinnedClient.on('error', (e) => pinnedErrors.push(String(e && e.message || e)));
+  await pinnedClient.joinRoom('udp-mode-room');
+  const pinnedSock = lastSocket();
+  pinnedSock.onmessage({ data: udpTokenMsg('tk-pin', 'callem.cloudfort.ir', 27015) });
+  check('override host/port beat the advertised endpoint',
+    nativeCalls.some((c) => c[0] === 'setUdpTarget' && c[1] === '194.62.43.188' &&
+      c[2] === 1111 && c[3] === 'tk-pin') && pinnedClient.udpEndpoint === '194.62.43.188:1111',
+    pinnedClient.udpEndpoint);
+  const udpModeErrorsBefore = pinnedErrors.length;
+  nativeEventCallback({ type: 'outFrame', frame: 'wVIAEXJvb20tc3BlZWtlcgIBAAAA9wAAAAA=' });
+  check('udp mode does not send audio frames over the socket when no UDP channel is up',
+    pinnedSock.sent.filter((m) => typeof m !== 'string').length === 0,
+    'binary frames on socket=' + pinnedSock.sent.filter((m) => typeof m !== 'string').length);
+  check('udp mode reports the missing UDP channel loudly (error event)',
+    pinnedErrors.length === udpModeErrorsBefore + 1 &&
+    /udp/i.test(String(pinnedErrors[pinnedErrors.length - 1])) &&
+    typeof pinnedClient.degradedReason === 'string' &&
+    /udp/i.test(pinnedClient.degradedReason),
+    pinnedErrors[pinnedErrors.length - 1]);
+
+  // (4) udp mode: a native bind failure is an announced failure, not a silent degrade.
+  const flakyClient = new lib.CallumClient('vc_live_KEY', { transportMode: 'udp' });
+  const flakyErrors = [];
+  flakyClient.on('error', (e) => flakyErrors.push(String(e && e.message || e)));
+  await flakyClient.joinRoom('flaky-room');
+  lastSocket().onmessage({ data: udpTokenMsg('tk-fail', 'callem.cloudfort.ir', 27018) });
+  await new Promise((r) => setImmediate(r));
+  check('udp mode announces a failed bind loudly',
+    flakyErrors.some((m) => m.includes('udp bind failed')),
+    JSON.stringify(flakyErrors));
+
+  // (5) validation: legacy enableUdp:false folds into the switch; unknown and
+  // malformed values fall back to the safe reading but are reported, never ignored.
+  check('enableUdp:false behaves as websocket mode while transportMode is auto',
+    new lib.CallumClient('k', { enableUdp: false }).transportMode === 'websocket');
+  const badMode = new lib.CallumClient('k', { transportMode: 'tcp' });
+  check('an unknown transportMode normalizes to auto', badMode.transportMode === 'auto');
+  await badMode.joinRoom('bad-mode-room');
+  check('an unknown transportMode is reported, not silently ignored',
+    typeof badMode.degradedReason === 'string' &&
+    badMode.degradedReason.includes('unknown transportMode'),
+    badMode.degradedReason);
+  const badOverride = lib.resolveUdpEndpoint('advertised.host', 27015, {
+    udpHostOverride: 'http://194.62.43.188', udpPortOverride: 70000,
+  });
+  check('malformed overrides fall back to the advertised endpoint and say so',
+    badOverride.host === 'advertised.host' && badOverride.port === 27015 &&
+    badOverride.invalidHostOverride && badOverride.invalidPortOverride,
+    JSON.stringify(badOverride));
 
   client.on('peer-speaking', () => {});
   client.dispose();

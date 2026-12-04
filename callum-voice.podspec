@@ -6,7 +6,7 @@ Pod::Spec.new do |s|
   # Kept in lock-step with package.json (@cloudfort/react-native 0.0.1) — one
   # release train for JS and native. Autolinking resolves this pod by the
   # podspec file sitting in the package root, so name == file name stays.
-  s.version      = "0.0.1"
+  s.version      = "0.1.0"
   s.summary      = "Real-time voice chat SDK for React Native (Callum protocol v2)"
   s.description  = <<-DESC
     Protocol v2 voice for React Native on iOS: AVAudioEngine capture with voice

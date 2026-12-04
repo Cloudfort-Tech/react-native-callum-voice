@@ -1,6 +1,6 @@
 // Copyright Cloudfort. All Rights Reserved.
 
-import { createVoiceConfig, VoiceConfig } from './VoiceConfig';
+import { createVoiceConfig, TransportMode, VoiceConfig } from './VoiceConfig';
 import { VoiceClient } from './VoiceClient';
 import { VoiceClientState } from './VoiceClientState';
 import { VoiceEventListener } from './VoiceEventListener';
@@ -62,6 +62,12 @@ type Handler = (...args: any[]) => void;
  * needed. Every richer knob (custom peer id, codec policy, noise gate,
  * spatial field, reconnect policy) is a {@link VoiceConfig} override in the
  * second argument; {@link CallumClient.on} gives listener-style events.
+ *
+ * The UDP-versus-WebSocket switch is one config variable —
+ * `transportMode: 'auto' | 'websocket' | 'udp'` — or, for "a different object
+ * construction" without touching options, the factories
+ * {@link CallumClient.overUdp} and {@link CallumClient.overWebSocket}
+ * (plus {@link CallumClient.withTransport} for the variable's factory form).
  */
 export class CallumClient {
   readonly config: VoiceConfig;
@@ -78,6 +84,39 @@ export class CallumClient {
     });
     this.voice = new VoiceClient(this.config);
     this.voice.setListener(this.buildListener());
+  }
+
+  // ── Data-plane construction (the UDP/TCP switch) ─────────────────
+
+  /**
+   * The same client over the WebSocket/TCP data plane, explicitly: the relay's
+   * `udp_token` pushes are ignored and audio never leaves the control socket's
+   * byte-identical v2 framing — the zero-code alternative to the config
+   * variable `transportMode: 'websocket'` (or the UI checkbox behind it).
+   */
+  static overWebSocket(apiKey: string, options: Partial<VoiceConfig> = {}): CallumClient {
+    return new CallumClient(apiKey, { ...options, transportMode: 'websocket' });
+  }
+
+  /**
+   * The same client with UDP **required**: no audio is carried over the
+   * WebSocket, and a UDP channel that cannot be established is reported loudly
+   * (`error` + `transport-degraded`) instead of silently degrading. Pass
+   * `udpHostOverride` / `udpPortOverride` here (or per-instance in the options)
+   * to pin the raw endpoint when the advertised host answers only over the
+   * reverse-proxied control plane — an HTTP reverse proxy cannot carry UDP.
+   */
+  static overUdp(apiKey: string, options: Partial<VoiceConfig> = {}): CallumClient {
+    return new CallumClient(apiKey, { ...options, transportMode: 'udp' });
+  }
+
+  /** Factory form of the single `transportMode` config variable. */
+  static withTransport(
+    apiKey: string,
+    mode: TransportMode,
+    options: Partial<VoiceConfig> = {},
+  ): CallumClient {
+    return new CallumClient(apiKey, { ...options, transportMode: mode });
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────
@@ -206,6 +245,16 @@ export class CallumClient {
   /** "udp" or "websocket" — the carrier audio travels on. */
   get transport(): string {
     return this.voice.transport;
+  }
+
+  /** The effective carrier switch: 'auto' | 'websocket' | 'udp'. */
+  get transportMode(): TransportMode {
+    return this.voice.transportMode;
+  }
+
+  /** "host:port" of the last UDP bind (overrides applied), or null. */
+  get udpEndpoint(): string | null {
+    return this.voice.udpEndpoint;
   }
 
   /** "opus" (Android + Concentus) or "pcm16" inside v2 framing. */

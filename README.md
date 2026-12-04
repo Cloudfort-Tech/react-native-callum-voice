@@ -86,9 +86,10 @@ once, re-renders on every client event and disposes it on unmount.
 
 | Export | What |
 | --- | --- |
-| `CallumClient` | Zero-config facade (above): lifecycle, rooms, mic/speaker, spatial, `on()/off()` events, state getters. |
-| `VoiceClient` | Full client used by `CallumClient` — takes a `VoiceConfig`, exposes `setListener(VoiceEventListener)`, the same room/mic/speaker/spatial methods, plus `isProtocolV2`, `latencyMicros`, `packetsLost`, `framesConcealed`, `usingInbandFec`, `microphoneLevel`, `transport`, `codec`, `degradedReason`. |
-| `createVoiceConfig`, `VoiceConfig` | Typed configuration with defaults (48 kHz, Opus 20 ms/24 kbps + FEC, UDP plane, spatial, noise gate). |
+| `CallumClient` | Zero-config facade (above): lifecycle, rooms, mic/speaker, spatial, `on()/off()` events, state getters, and the data-plane factories `overUdp` / `overWebSocket` / `withTransport`. |
+| `VoiceClient` | Full client used by `CallumClient` — takes a `VoiceConfig`, exposes `setListener(VoiceEventListener)`, the same room/mic/speaker/spatial methods, plus `isProtocolV2`, `latencyMicros`, `packetsLost`, `framesConcealed`, `usingInbandFec`, `microphoneLevel`, `transport`, `transportMode`, `udpEndpoint`, `codec`, `degradedReason`. |
+| `createVoiceConfig`, `VoiceConfig` | Typed configuration with defaults (48 kHz, Opus 20 ms/24 kbps + FEC, `transportMode: 'auto'` UDP plane, spatial, noise gate). |
+| `TransportMode`, `normalizeTransportMode`, `resolveUdpEndpoint` | The canonical UDP/TCP switch values and their resolution logic (exported so tests/apps assert the same rules the client applies). |
 | `VoiceClientState`, `VoiceEventListener` | State enum and the callback interface. |
 | `CallumProtocol` | The v2 wire codec (`encode`, `tryDecode`, `clampId`, base64 bridge helpers). |
 | `useCallumClient` | React hook managing a `CallumClient`. |
@@ -98,6 +99,54 @@ Events (`client.on(event, handler)`): `connected`, `disconnected`,
 `peer-left`, `peer-speaking`, `peer-stopped`, `peer-moved`, `mic-enabled`,
 `mic-disabled`, `speaker-enabled`, `speaker-disabled`, `state-changed`,
 `transport-degraded`, `codec-changed`, `latency`, `error`.
+
+## Transport mode: switching the audio plane between UDP and WebSocket/TCP
+
+One config variable decides the carrier — `transportMode` — and the same thing
+can be expressed as a different object construction (factory), so a UI checkbox
+or a build-time constant both map cleanly:
+
+```ts
+// (a) one variable
+const client = new CallumClient('vc_live_…', { transportMode: 'udp' });
+// (b) a different object construction
+const udp = CallumClient.overUdp('vc_live_…');
+const tcp = CallumClient.overWebSocket('vc_live_…');
+```
+
+| Mode | Behaviour |
+| --- | --- |
+| `auto` (default) | Bind UDP when the relay issues a `udp_token`; otherwise silently keep the WebSocket data plane (the behaviour before this switch). |
+| `websocket` | Never attempt UDP, even when a `udp_token` is issued: no native bind happens. v2 framing on the control socket stays byte-identical. |
+| `udp` | UDP is **required**: audio frames are never carried over the control WebSocket, and a failure to establish UDP fires `error` + `transport-degraded` loudly instead of degrading silently. |
+
+Endpoint pinning (optional, same on every SDK): `udpHostOverride` (empty =
+advertised host) and `udpPortOverride` (0 = advertised port). The measured
+reason: the hosted control plane is served via a domain behind an HTTP reverse
+proxy (`callem.cloudfort.ir`) — a reverse proxy cannot carry UDP — while UDP
+only answers on the raw IP (`194.62.43.188:1111`), so a client that resolves
+the advertised domain may need to pin the raw endpoint:
+
+```ts
+const client = CallumClient.overUdp('vc_live_…', {
+  udpHostOverride: '194.62.43.188',
+  udpPortOverride: 1111,
+});
+```
+
+Malformed overrides are never silently dropped: the advertised endpoint is used
+and a `transport-degraded` event names what was ignored. `resolveUdpEndpoint`
+and `normalizeTransportMode` are exported for apps that want the same
+resolution logic. The legacy `enableUdp: false` remains honoured: while
+`transportMode` is at its `auto` default it behaves exactly like
+`transportMode: 'websocket'`; an explicit `transportMode` wins.
+
+The overrides are applied in TypeScript before the `setUdpTarget(host, port,
+token)` bridge call, so the native Kotlin/Swift socket connects to the pinned
+endpoint with **no native change** (hand-verified against
+`CallumVoiceModule.kt` / `CallumVoiceModule.swift`; not compiler-checked here —
+there is no Kotlin/Swift toolchain on this machine). The UDP data plane itself
+(native `UdpDataChannel`) is untouched.
 
 ## Protocol v2 wire format
 

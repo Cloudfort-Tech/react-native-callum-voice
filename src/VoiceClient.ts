@@ -3,7 +3,13 @@
 import { NativeEventEmitter, NativeModules } from 'react-native';
 
 import { VoiceClientState } from './VoiceClientState';
-import { VoiceConfig } from './VoiceConfig';
+import {
+  resolveUdpEndpoint,
+  normalizeTransportMode,
+  TRANSPORT_MODES,
+  TransportMode,
+  VoiceConfig,
+} from './VoiceConfig';
 import { VoiceEventListener } from './VoiceEventListener';
 import * as Protocol from './CallumProtocol';
 
@@ -122,6 +128,16 @@ function peerComputeRms(peer: PeerState): number {
  * UDP data plane (pure datagrams, no TCP head-of-line blocking), with the
  * control WebSocket as a fallback carrier for the *same* binary framing,
  * spatial audio, a microphone-side noise gate, and measured ping/pong RTT.
+ *
+ * The carrier is a one-variable switch: `transportMode` in the config —
+ * 'auto' (default, binds UDP when the relay issues a udp_token, else keeps the
+ * WebSocket plane silently), 'websocket' (never attempts UDP; v2 framing stays
+ * byte-identical), 'udp' (UDP required: audio is never carried over the
+ * WebSocket and a failed UDP establishment is reported loudly). Pair it with
+ * `udpHostOverride`/`udpPortOverride` when the relay advertises an address
+ * that cannot answer UDP (the hosted control plane sits behind a domain/reverse
+ * proxy — an HTTP reverse proxy cannot carry UDP — while the raw IP
+ * 194.62.43.188:1111 does).
  * Audio capture, coding and playback run in the native modules (Concentus
  * libopus on Android, AVAudioEngine on iOS); this class owns the control
  * channel and the app-facing event surface.
@@ -171,6 +187,8 @@ export class VoiceClient {
   private transportName = 'websocket';
   /** {@code "host:port"} the native UDP channel was last asked to bind. */
   private udpBoundTarget: string | null = null;
+  /** transportMode 'udp' reports its failure loudly — but only once per session. */
+  private udpRequiredAnnounced = false;
   private nativeStarted = false;
   /** getConstants().OPUS_AVAILABLE of the native engine; null until read. */
   private nativeOpusAvailable: boolean | null = null;
@@ -270,6 +288,20 @@ export class VoiceClient {
     return this.transportName;
   }
 
+  /**
+   * The effective UDP-vs-WebSocket switch for this client: the normalized
+   * `transportMode`, with the legacy `enableUdp: false` honoured as 'websocket'
+   * while the mode is at its 'auto' default.
+   */
+  get transportMode(): TransportMode {
+    return this.effectiveMode();
+  }
+
+  /** {@code "host:port"} of the last UDP bind handed to native, or null. */
+  get udpEndpoint(): string | null {
+    return this.udpBoundTarget;
+  }
+
   /** {@code "opus"} or {@code "pcm16"} as negotiated for the room. */
   get codec(): string {
     return this.negotiatedCodec;
@@ -300,6 +332,29 @@ export class VoiceClient {
 
     this.setState(VoiceClientState.Connecting);
     this.ensureNativeListener();
+
+    // Validate the transport switch before anything rides on it. An absent
+    // value is the clean default (normalized to "auto" silently); anything
+    // else that is not a canonical spelling is reported.
+    const rawMode = this.config.transportMode;
+    if (rawMode !== undefined && (typeof rawMode !== 'string' || !TRANSPORT_MODES.includes(rawMode as TransportMode))) {
+      this.markDegraded(
+        'unknown transportMode ' + JSON.stringify(rawMode) + '; using "auto"',
+      );
+    }
+    if (this.effectiveMode() === 'udp') {
+      if (!this.config.useProtocolV2) {
+        // The UDP plane is negotiated through the v2 hello/udp_token exchange;
+        // with v2 off there is no path to UDP, so say so loudly up front.
+        this.announceUdpRequiredFailure(
+          'transportMode "udp" requires protocol v2; useProtocolV2 is disabled',
+        );
+      } else if (this.native === null) {
+        this.announceUdpRequiredFailure(
+          'transportMode "udp" requires the native audio module, which is unavailable',
+        );
+      }
+    }
 
     const scheme = this.resolveScheme();
     let url =
@@ -469,6 +524,7 @@ export class VoiceClient {
     this.v2Active = false;
     this.transportName = 'websocket';
     this.udpBoundTarget = null;
+    this.udpRequiredAnnounced = false;
     this.currentRoom = null;
     this.setState(VoiceClientState.Connected);
     this.listener?.onRoomLeft?.(room);
@@ -655,23 +711,56 @@ export class VoiceClient {
           // there (degraded event rather than a silent mismatch).
           this.applyRoomCodec(roomCodec);
         }
-        if (this.nativeStarted && this.native !== null) {
-          const host = String(json['host'] ?? '');
-          const port = Number(json['port'] ?? 0);
-          const target = `${host}:${port}`;
-          // The relay renews the token on its own (half of its TTL) so a long
-          // call never expires. Native closes the socket before re-binding, so
-          // handing it a renewal it does not need would interrupt live audio;
-          // a changed endpoint still re-binds, and so does a channel that never
-          // came up as udp.
-          if (this.transportName === 'udp' && this.udpBoundTarget === target) {
-            return;
-          }
-          this.udpBoundTarget = target;
-          this.native
-            .setUdpTarget(host, port, String(json['token'] ?? ''))
-            .catch((e) => this.markDegraded('udp bind failed: ' + this.messageOf(e)));
+
+        // ── transportMode switch ─────────────────────────────────────
+        // 'websocket' never adopts an issued token: no native bind happens
+        // and the audio keeps riding the control socket in byte-identical
+        // v2 framing. 'auto' (default) and 'udp' both bind below.
+        if (this.effectiveMode() === 'websocket') return;
+
+        const endpoint = resolveUdpEndpoint(
+          String(json['host'] ?? ''),
+          Number(json['port'] ?? 0),
+          this.config,
+        );
+        if (endpoint.invalidHostOverride || endpoint.invalidPortOverride) {
+          // An invalid pin must never be silently dropped: say what was
+          // ignored and which advertised endpoint is used instead.
+          const ignored = endpoint.invalidHostOverride && endpoint.invalidPortOverride
+            ? 'udpHostOverride and udpPortOverride'
+            : endpoint.invalidHostOverride ? 'udpHostOverride' : 'udpPortOverride';
+          this.markDegraded(
+            'invalid ' + ignored + '; binding the advertised endpoint ' +
+            endpoint.host + ':' + endpoint.port,
+          );
         }
+        const target = `${endpoint.host}:${endpoint.port}`;
+
+        if (!(this.nativeStarted && this.native !== null)) {
+          if (this.effectiveMode() === 'udp') {
+            this.announceUdpRequiredFailure(
+              'transportMode "udp" requires the native audio session, which is not running',
+            );
+          }
+          return;
+        }
+        // The relay renews the token on its own (half of its TTL) so a long
+        // call never expires. Native closes the socket before re-binding, so
+        // handing it a renewal it does not need would interrupt live audio;
+        // a changed endpoint still re-binds, and so does a channel that never
+        // came up as udp. The comparison runs on the *effective* (post-override)
+        // endpoint so a pin change and an advertised-address change both re-bind.
+        if (this.transportName === 'udp' && this.udpBoundTarget === target) {
+          return;
+        }
+        this.udpBoundTarget = target;
+        this.native
+          .setUdpTarget(endpoint.host, endpoint.port, String(json['token'] ?? ''))
+          .catch((e) => {
+            const reason = 'udp bind failed: ' + this.messageOf(e);
+            if (this.effectiveMode() === 'udp') this.announceUdpRequiredFailure(reason);
+            else this.markDegraded(reason);
+          });
         return;
       }
 
@@ -868,6 +957,19 @@ export class VoiceClient {
           if (ev.transport === 'udp' && this._degradedReason !== null) {
             // A data plane that came up after a failure is no longer degraded.
             this._degradedReason = null;
+            this.udpRequiredAnnounced = false;
+          }
+          if (
+            ev.transport === 'websocket' &&
+            this.effectiveMode() === 'udp' &&
+            this.udpBoundTarget !== null
+          ) {
+            // Native gave up on the required UDP channel (bind timeout or
+            // handshake failure): that is a loud failure, not a silent degrade.
+            this.announceUdpRequiredFailure(
+              'transportMode "udp": the UDP channel dropped back to websocket ' +
+              '(bind timeout or handshake failure)',
+            );
           }
         }
         break;
@@ -911,6 +1013,16 @@ export class VoiceClient {
       case 'outFrame': {
         // WS fallback carriage: the v2 data plane failed or was never offered,
         // so the same framed bytes ride the control socket's binary messages.
+        // transportMode 'udp' forbids that carriage — when the UDP channel is
+        // not up, the frame is dropped and the failure is announced loudly
+        // once, instead of audio silently slipping onto TCP.
+        if (this.effectiveMode() === 'udp' && this.transportName !== 'udp') {
+          this.announceUdpRequiredFailure(
+            'transportMode "udp": no UDP channel is up, audio frames are not ' +
+            'carried over the control WebSocket',
+          );
+          break;
+        }
         if (ev.frame && this.ws?.readyState === WebSocket.OPEN) {
           // .slice() detaches from the pooled buffer so send() carries no slack.
           this.ws.send(Protocol.decodeBase64(ev.frame).slice().buffer as ArrayBuffer);
@@ -1020,6 +1132,14 @@ export class VoiceClient {
   /** Send captured audio to server — legacy v1 path only. */
   sendAudio(samples: Int16Array): void {
     if (!this.micEnabled || this.ws?.readyState !== WebSocket.OPEN) return;
+    // transportMode 'udp' never carries audio on the control socket, not even
+    // on the v1 fallback (v1 has no UDP plane at all — connect() says so).
+    if (this.effectiveMode() === 'udp') {
+      this.announceUdpRequiredFailure(
+        'transportMode "udp": refusing to send audio over the control WebSocket',
+      );
+      return;
+    }
 
     const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
     this.ws.send(bytes.slice());
@@ -1048,6 +1168,7 @@ export class VoiceClient {
       this.nativeStarted = false;
     }
     this.udpBoundTarget = null;
+    this.udpRequiredAnnounced = false;
 
     // Notify peers leaving
     const peerIds = Array.from(this.peers.keys());
@@ -1168,6 +1289,28 @@ export class VoiceClient {
   private markDegraded(reason: string): void {
     this._degradedReason = reason;
     this.listener?.onTransportDegraded?.(reason);
+  }
+
+  /**
+   * Resolve the transportMode config key: canonical spelling, tolerant parse,
+   * and the legacy `enableUdp: false` honoured while the mode is untouched.
+   */
+  private effectiveMode(): TransportMode {
+    const mode = normalizeTransportMode(this.config.transportMode);
+    if (mode === 'auto' && this.config.enableUdp === false) return 'websocket';
+    return mode;
+  }
+
+  /**
+   * transportMode 'udp' means UDP is *required*: the failure surfaces as an
+   * `error` event as well as `transport-degraded`, once per session, instead of
+   * audio quietly continuing over the WebSocket.
+   */
+  private announceUdpRequiredFailure(reason: string): void {
+    this.markDegraded(reason);
+    if (this.udpRequiredAnnounced) return;
+    this.udpRequiredAnnounced = true;
+    this.raiseError(new Error(reason));
   }
 
   private messageOf(e: unknown): string {

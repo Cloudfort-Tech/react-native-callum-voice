@@ -1,6 +1,89 @@
 // Copyright Cloudfort. All Rights Reserved.
 
 /**
+ * Which carrier the audio data plane runs on — the one-variable UDP/TCP switch.
+ *
+ * - `auto` (default): bind UDP when the relay issues a `udp_token`, otherwise
+ *   silently keep the WebSocket data plane (the behaviour before this switch).
+ * - `websocket`: never attempt UDP, even when a `udp_token` is issued. The v2
+ *   framing on the control socket stays byte-identical.
+ * - `udp`: UDP is **required** — audio is not carried over the WebSocket, and a
+ *   failure to establish UDP is reported loudly (`error` + `transport-degraded`)
+ *   instead of silently degrading.
+ */
+export type TransportMode = 'auto' | 'websocket' | 'udp';
+
+/** The canonical spelling of every mode; shared verbatim across the Callum SDKs. */
+export const TRANSPORT_MODES: readonly TransportMode[] = ['auto', 'websocket', 'udp'];
+
+/** Case/whitespace-tolerant parse; an unknown value normalizes to `auto`. */
+export function normalizeTransportMode(value: unknown): TransportMode {
+  const v = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return v === 'websocket' || v === 'udp' ? v : 'auto';
+}
+
+/** The UDP endpoint the data plane will actually use, after overrides. */
+export interface UdpEndpoint {
+  host: string;
+  port: number;
+  /** True when `udpHostOverride` replaced the advertised host. */
+  hostOverridden: boolean;
+  /** True when `udpPortOverride` replaced the advertised port. */
+  portOverridden: boolean;
+  /** True when `udpHostOverride` was set but malformed (advertised host used instead). */
+  invalidHostOverride: boolean;
+  /** True when `udpPortOverride` was set but out of range (advertised port used instead). */
+  invalidPortOverride: boolean;
+}
+
+/**
+ * A plain host for `udpHostOverride`: hostname or IPv4/IPv6 literal, no scheme,
+ * no path, and no inline `:port` (that is what `udpPortOverride` is for).
+ */
+function isPlainHost(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 253 &&
+    /^[A-Za-z0-9.:-]+$/.test(value) &&
+    // A trailing ":port" does not belong in a host: udpPortOverride carries it.
+    !/:\d+$/.test(value)
+  );
+}
+
+/**
+ * Resolve the UDP endpoint to hand the native socket: an override wins over the
+ * relay-advertised value, and an invalid override is reported (never silently
+ * dropped — the caller can see `invalidHostOverride`/`invalidPortOverride`).
+ */
+export function resolveUdpEndpoint(
+  advertisedHost: string,
+  advertisedPort: number,
+  config: Pick<VoiceConfig, 'udpHostOverride' | 'udpPortOverride'>,
+): UdpEndpoint {
+  const rawHost = typeof config.udpHostOverride === 'string' ? config.udpHostOverride.trim() : '';
+  const hostOverridden = rawHost !== '' && isPlainHost(rawHost);
+  const invalidHostOverride = rawHost !== '' && !hostOverridden;
+
+  const rawPort = config.udpPortOverride;
+  const portOverridden =
+    typeof rawPort === 'number' &&
+    Number.isInteger(rawPort) &&
+    rawPort >= 1 &&
+    rawPort <= 65535 &&
+    rawPort !== 0;
+  const invalidPortOverride = rawPort !== undefined && rawPort !== 0 && !portOverridden;
+
+  return {
+    host: hostOverridden ? rawHost : advertisedHost,
+    port: portOverridden ? (rawPort as number) : advertisedPort,
+    hostOverridden,
+    portOverridden,
+    invalidHostOverride,
+    invalidPortOverride,
+  };
+}
+
+/**
  * Configuration for connecting to the voice chat service.
  */
 export interface VoiceConfig {
@@ -40,8 +123,36 @@ export interface VoiceConfig {
   /** Speak protocol v2 (Opus + FEC, spatial, UDP data plane). Default true. */
   useProtocolV2: boolean;
 
-  /** Prefer the authenticated UDP data plane over the control socket (default true) */
+  /**
+   * Prefer the authenticated UDP data plane over the control socket (default true).
+   * Legacy parity flag: while `transportMode` is left at its `auto` default,
+   * `enableUdp: false` behaves exactly like `transportMode: 'websocket'`. An
+   * explicit `transportMode` is the canonical switch and always wins.
+   */
   enableUdp: boolean;
+
+  /**
+   * The UDP-vs-WebSocket data-plane switch: 'auto' (default — bind UDP when the
+   * relay issues a udp_token, else keep the WebSocket plane), 'websocket'
+   * (never attempt UDP; v2 framing stays byte-identical), 'udp' (UDP required:
+   * audio is not carried over the WebSocket and a failed bind is reported
+   * loudly instead of silently degrading).
+   */
+  transportMode: TransportMode;
+
+  /**
+   * Pin the UDP host instead of the relay-advertised one ('' = advertised).
+   * Measured need: the hosted control plane is served through a domain/reverse
+   * proxy (callem.cloudfort.ir) while UDP only answers on a raw IP
+   * (194.62.43.188:1111) — an HTTP reverse proxy cannot carry UDP, so a client
+   * on the advertised domain may have to pin the raw endpoint. Empty or
+   * malformed values fall back to the advertised host (malformed ones are
+   * reported through `transport-degraded`, never silently dropped).
+   */
+  udpHostOverride: string;
+
+  /** Pin the UDP port instead of the relay-advertised one (0 = advertised). */
+  udpPortOverride: number;
 
   /** Transmit Opus when the room pins it; false keeps PCM inside v2 framing */
   useOpus: boolean;
@@ -104,6 +215,9 @@ export function createVoiceConfig(overrides: Partial<VoiceConfig>): VoiceConfig 
     autoGainControl: true,
     useProtocolV2: true,
     enableUdp: true,
+    transportMode: 'auto',
+    udpHostOverride: '',
+    udpPortOverride: 0,
     useOpus: true,
     opusFrameMilliseconds: 20,
     opusBitrate: 24000,
