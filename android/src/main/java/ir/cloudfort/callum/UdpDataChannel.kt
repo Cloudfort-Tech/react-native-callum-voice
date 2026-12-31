@@ -26,6 +26,10 @@ class UdpDataChannel : AutoCloseable {
         /** One datagram is a whole v2 frame, PCM fallback included. */
         private const val MAX_DATAGRAM_BYTES = CallumProtocol.MAX_PACKET_BYTES
         private const val KEEPALIVE_INTERVAL_MS = 10_000L
+        private const val HANDSHAKE_RESEND_MS = 700L
+
+        /** Every ping is answered; this long without any datagram means the path is gone. */
+        private const val SILENCE_LIMIT_MS = 25_000L
 
         /**
          * Positions travel as plain JSON numbers; trailing zeros would only waste
@@ -74,6 +78,10 @@ class UdpDataChannel : AutoCloseable {
     private val socket = DatagramSocket().also { it.setReceiveBufferSize(256 * 1024) }
     private val receiveBuf = ByteArray(MAX_DATAGRAM_BYTES)
     private val running = AtomicBoolean(false)
+    private val failed = AtomicBoolean(false)
+
+    @Volatile
+    private var lastReceivedNs = 0L
     private val handshakeLatch = CountDownLatch(1)
 
     @Volatile
@@ -138,7 +146,7 @@ class UdpDataChannel : AutoCloseable {
             start()
         }
 
-        try {
+        val handshake = try {
             val hs = JSONObject()
             hs.put("token", this.token)
             hs.put("room", this.room)
@@ -149,14 +157,21 @@ class UdpDataChannel : AutoCloseable {
             hs.put("spatial", spatial)
             hs.put("client_ts_ns", System.currentTimeMillis() * 1_000_000L)
 
-            send(CallumProtocol.encodeHandshake(this.room, this.peer, hs.toString()))
+            CallumProtocol.encodeHandshake(this.room, this.peer, hs.toString())
         } catch (e: Exception) {
-            fail("udp handshake send failed: ${e.message}")
+            fail("udp handshake failed: ${e.message}")
             return false
         }
 
         try {
-            handshakeLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            // A single datagram can be lost, so it is repeated until it is answered.
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+            var leftMs = timeoutMs
+            while (leftMs > 0) {
+                send(handshake)
+                if (handshakeLatch.await(minOf(leftMs, HANDSHAKE_RESEND_MS), TimeUnit.MILLISECONDS)) break
+                leftMs = (deadline - System.nanoTime()) / 1_000_000L
+            }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }
@@ -181,6 +196,7 @@ class UdpDataChannel : AutoCloseable {
                 socket.receive(packet)
                 val pkt = CallumProtocol.tryDecode(receiveBuf, 0, packet.length)
                 packet.setLength(receiveBuf.size)
+                lastReceivedNs = System.nanoTime()
                 if (pkt != null) handle(pkt)
             }
         } catch (e: Exception) {
@@ -241,6 +257,10 @@ class UdpDataChannel : AutoCloseable {
             while (running.get() && isBound) {
                 TimeUnit.MILLISECONDS.sleep(KEEPALIVE_INTERVAL_MS)
                 if (!running.get() || !isBound) return
+                if (System.nanoTime() - lastReceivedNs > SILENCE_LIMIT_MS * 1_000_000L) {
+                    fail("udp went silent")
+                    return
+                }
                 sendPing()
             }
         } catch (e: InterruptedException) {
@@ -284,8 +304,10 @@ class UdpDataChannel : AutoCloseable {
 
     private fun fail(reason: String) {
         isBound = false
+        // One failure is one report: after a send error the receive loop fails as well.
+        val first = failed.compareAndSet(false, true)
         handshakeLatch.countDown()
-        listener?.onFailed(reason)
+        if (first) listener?.onFailed(reason)
     }
 
     override fun close() {

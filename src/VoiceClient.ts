@@ -175,6 +175,13 @@ export class VoiceClient {
   private reconnectAttempts = 0;
   private prevRoom: string | null = null;
   private prevMicEnabled = false;
+  /** False once the app disconnected or the relay refused the key: do not retry. */
+  private mayReconnect = false;
+  private connecting: Promise<void> | null = null;
+  /** Last data-plane token; it usually arrives before a room is joined. */
+  private udpToken: { host: string; port: number; token: string } | null = null;
+  /** Codec the native session currently runs. */
+  private nativeCodec: string | null = null;
 
   private native: CallumNativeModule | null = null;
   private emitter: NativeEventEmitter | null = null;
@@ -220,7 +227,8 @@ export class VoiceClient {
 
   /** Whether connected to server */
   get isConnected(): boolean {
-    return this._state >= VoiceClientState.Connected;
+    // Reconnecting is numerically above InRoom but has no usable connection.
+    return this._state === VoiceClientState.Connected || this._state === VoiceClientState.InRoom;
   }
 
   /** Whether joined a room */
@@ -328,9 +336,30 @@ export class VoiceClient {
    * both rely on that ordering.
    */
   async connect(): Promise<void> {
-    if (this._state >= VoiceClientState.Connected) return;
+    if (this.isConnected) return;
+    if (this.connecting !== null) return this.connecting;
 
-    this.setState(VoiceClientState.Connecting);
+    // Called while a reconnect is waiting, this simply runs it now.
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this._state !== VoiceClientState.Reconnecting) this.reconnectAttempts = 0;
+    this.mayReconnect = true;
+    return this.openSocket();
+  }
+
+  private openSocket(): Promise<void> {
+    const attempt = this.runConnect().finally(() => {
+      if (this.connecting === attempt) this.connecting = null;
+    });
+    this.connecting = attempt;
+    return attempt;
+  }
+
+  private async runConnect(): Promise<void> {
+    // A retry stays Reconnecting until it succeeds or the attempts run out.
+    if (this._state !== VoiceClientState.Reconnecting) this.setState(VoiceClientState.Connecting);
     this.ensureNativeListener();
 
     // Validate the transport switch before anything rides on it. An absent
@@ -381,17 +410,21 @@ export class VoiceClient {
         reject(e instanceof Error ? e : new Error(String(e)));
       };
       try {
-        this.ws = new WebSocket(url);
-        this.ws.binaryType = 'arraybuffer';
+        const ws = new WebSocket(url);
+        ws.binaryType = 'arraybuffer';
+        this.ws = ws;
 
-        this.ws.onopen = () => {
-          if (settled) return;
+        // Every handler ignores a socket that was already replaced or closed: its
+        // late events must not tear down the connection that took its place.
+        ws.onopen = () => {
+          if (settled || this.ws !== ws) return;
           settled = true;
           this.handleWebSocketConnected();
           resolve();
         };
 
-        this.ws.onmessage = (event) => {
+        ws.onmessage = (event) => {
+          if (this.ws !== ws) return;
           if (typeof event.data === 'string') {
             this.handleTextMessage(event.data);
           } else if (event.data instanceof ArrayBuffer) {
@@ -399,18 +432,25 @@ export class VoiceClient {
           }
         };
 
-        this.ws.onclose = (event) => {
-          this.handleClose(event.code ?? 1006, event.reason ?? '');
-          this.handleDisconnect();
+        ws.onclose = (event) => {
+          if (this.ws === ws) {
+            this.handleClose(event.code ?? 1006, event.reason ?? '');
+            this.handleDisconnect();
+          }
           settleFail(
             new Error('WebSocket closed before connect (code ' + (event.code ?? 1006) + ')'),
           );
         };
 
-        this.ws.onerror = () => {
-          const error = new Error('WebSocket error');
-          this.raiseError(error);
-          this.handleDisconnect();
+        ws.onerror = (event) => {
+          const detail = String((event as { message?: unknown } | undefined)?.message ?? '');
+          const error = new Error(detail ? 'WebSocket error: ' + detail : 'WebSocket error');
+          if (this.ws === ws) {
+            // A refused API key fails the upgrade itself; RN reports the status here.
+            if (/\b(401|403)\b/.test(detail)) this.refuseKey('Authentication failed');
+            this.raiseError(error);
+            this.handleDisconnect();
+          }
           settleFail(error);
         };
       } catch (e) {
@@ -423,7 +463,9 @@ export class VoiceClient {
 
   /** Disconnect from the server */
   disconnect(): void {
-    this.config.autoReconnect = false;
+    this.mayReconnect = false;
+    this.prevRoom = null;
+    this.prevMicEnabled = false;
     this.cleanup();
     this.setState(VoiceClientState.Disconnected);
     this.listener?.onDisconnected?.();
@@ -433,17 +475,20 @@ export class VoiceClient {
 
   /** Join a voice room (connects first when the client is offline). */
   async joinRoom(roomId: string): Promise<void> {
-    if (this._state < VoiceClientState.Connected) {
+    if (!this.isConnected) {
+      this.prevRoom = null; // an explicit join replaces the room to restore
       await this.connect();
     }
-    if (this._state < VoiceClientState.Connected) {
+    if (!this.isConnected) {
       this.raiseError(new Error('Not connected'));
       return;
     }
 
     if (this.currentRoom !== null) {
-      await this.leaveRoom();
+      // The join itself moves this peer on the relay, so no separate leave is sent.
+      await this.exitRoom(false);
     }
+    const ws = this.ws;
 
     const joinMsg: Record<string, unknown> = {
       type: 'join',
@@ -466,12 +511,17 @@ export class VoiceClient {
       try {
         await this.native.configureSession(this.nativeSessionParams(roomId));
         this.nativeStarted = true;
+        this.nativeCodec = this.desiredCodec();
       } catch (e) {
         this.markDegraded('native session failed: ' + this.messageOf(e));
       }
     }
 
+    // The connection may have dropped, or the app left, while native was starting.
+    if (this.ws !== ws || this.currentRoom !== roomId) return;
+
     this.sendText(JSON.stringify(joinMsg));
+    this.bindUdp();
 
     // Start speaking detection timer (legacy v1 rings; v2 levels arrive from
     // the native mixer as peerLevel events).
@@ -486,6 +536,10 @@ export class VoiceClient {
 
   /** Leave the current room */
   async leaveRoom(): Promise<void> {
+    await this.exitRoom(true);
+  }
+
+  private async exitRoom(tellRelay: boolean): Promise<void> {
     if (this.currentRoom === null) return;
 
     this.stopMic();
@@ -506,6 +560,9 @@ export class VoiceClient {
       }
     }
 
+    // Without this the relay keeps the seat and goes on sending the room's audio.
+    if (tellRelay) this.sendText('{"type":"leave"}');
+
     if (this.nativeStarted && this.native !== null) {
       try {
         await this.native.stopSession();
@@ -514,6 +571,8 @@ export class VoiceClient {
       }
       this.nativeStarted = false;
     }
+    // A dropped connection already cleaned up and may even have re-joined.
+    if (this.currentRoom !== room) return;
 
     const peerIds = Array.from(this.peers.keys());
     this.peers.clear();
@@ -647,7 +706,7 @@ export class VoiceClient {
 
   /** Dispose and release all resources */
   dispose(): void {
-    this.config.autoReconnect = false;
+    this.mayReconnect = false;
     this.cleanup();
     this.subscription?.remove();
     this.subscription = null;
@@ -712,55 +771,12 @@ export class VoiceClient {
           this.applyRoomCodec(roomCodec);
         }
 
-        // ── transportMode switch ─────────────────────────────────────
-        // 'websocket' never adopts an issued token: no native bind happens
-        // and the audio keeps riding the control socket in byte-identical
-        // v2 framing. 'auto' (default) and 'udp' both bind below.
-        if (this.effectiveMode() === 'websocket') return;
-
-        const endpoint = resolveUdpEndpoint(
-          String(json['host'] ?? ''),
-          Number(json['port'] ?? 0),
-          this.config,
-        );
-        if (endpoint.invalidHostOverride || endpoint.invalidPortOverride) {
-          // An invalid pin must never be silently dropped: say what was
-          // ignored and which advertised endpoint is used instead.
-          const ignored = endpoint.invalidHostOverride && endpoint.invalidPortOverride
-            ? 'udpHostOverride and udpPortOverride'
-            : endpoint.invalidHostOverride ? 'udpHostOverride' : 'udpPortOverride';
-          this.markDegraded(
-            'invalid ' + ignored + '; binding the advertised endpoint ' +
-            endpoint.host + ':' + endpoint.port,
-          );
-        }
-        const target = `${endpoint.host}:${endpoint.port}`;
-
-        if (!(this.nativeStarted && this.native !== null)) {
-          if (this.effectiveMode() === 'udp') {
-            this.announceUdpRequiredFailure(
-              'transportMode "udp" requires the native audio session, which is not running',
-            );
-          }
-          return;
-        }
-        // The relay renews the token on its own (half of its TTL) so a long
-        // call never expires. Native closes the socket before re-binding, so
-        // handing it a renewal it does not need would interrupt live audio;
-        // a changed endpoint still re-binds, and so does a channel that never
-        // came up as udp. The comparison runs on the *effective* (post-override)
-        // endpoint so a pin change and an advertised-address change both re-bind.
-        if (this.transportName === 'udp' && this.udpBoundTarget === target) {
-          return;
-        }
-        this.udpBoundTarget = target;
-        this.native
-          .setUdpTarget(endpoint.host, endpoint.port, String(json['token'] ?? ''))
-          .catch((e) => {
-            const reason = 'udp bind failed: ' + this.messageOf(e);
-            if (this.effectiveMode() === 'udp') this.announceUdpRequiredFailure(reason);
-            else this.markDegraded(reason);
-          });
+        this.udpToken = {
+          host: String(json['host'] ?? ''),
+          port: Number(json['port'] ?? 0),
+          token: String(json['token'] ?? ''),
+        };
+        this.bindUdp();
         return;
       }
 
@@ -789,6 +805,11 @@ export class VoiceClient {
         return;
       }
 
+      if (type === 'error' && json['request'] === 'join') {
+        this.handleJoinRefused(String(json['room'] ?? ''), String(json['error'] ?? 'refused'));
+        return;
+      }
+
       if (type === 'error') {
         // A relay that rejects v2 keeps talking legacy on the same socket.
         this.markDegraded(String(json['error'] ?? 'server rejected v2'));
@@ -797,6 +818,71 @@ export class VoiceClient {
     } catch (e) {
       this.raiseError(e instanceof Error ? e : new Error(String(e)));
     }
+  }
+
+  /**
+   * Hand the stored token to native once there is a room to authenticate for.
+   * The relay sends the token right after connect, while the client is still in
+   * the lobby, so joinRoom() calls this as well as the token message itself.
+   */
+  private bindUdp(): void {
+    // 'websocket' never adopts an issued token: no native bind happens and the
+    // audio keeps riding the control socket in byte-identical v2 framing.
+    if (this.udpToken === null || this.effectiveMode() === 'websocket') return;
+    if (this.currentRoom === null) return;
+
+    if (!(this.nativeStarted && this.native !== null)) {
+      if (this.effectiveMode() === 'udp') {
+        this.announceUdpRequiredFailure(
+          'transportMode "udp" requires the native audio session, which is not running',
+        );
+      }
+      return;
+    }
+
+    const endpoint = resolveUdpEndpoint(this.udpToken.host, this.udpToken.port, this.config);
+    if (endpoint.invalidHostOverride || endpoint.invalidPortOverride) {
+      // An invalid pin must never be silently dropped: say what was
+      // ignored and which advertised endpoint is used instead.
+      const ignored = endpoint.invalidHostOverride && endpoint.invalidPortOverride
+        ? 'udpHostOverride and udpPortOverride'
+        : endpoint.invalidHostOverride ? 'udpHostOverride' : 'udpPortOverride';
+      this.markDegraded(
+        'invalid ' + ignored + '; binding the advertised endpoint ' +
+        endpoint.host + ':' + endpoint.port,
+      );
+    }
+    const target = `${endpoint.host}:${endpoint.port}`;
+
+    // The relay renews the token on its own (half of its TTL) so a long
+    // call never expires. Native closes the socket before re-binding, so
+    // handing it a renewal it does not need would interrupt live audio;
+    // a changed endpoint still re-binds, and so does a channel that never
+    // came up as udp. The comparison runs on the *effective* (post-override)
+    // endpoint so a pin change and an advertised-address change both re-bind.
+    if (this.transportName === 'udp' && this.udpBoundTarget === target) return;
+
+    this.udpBoundTarget = target;
+    this.native
+      .setUdpTarget(endpoint.host, endpoint.port, this.udpToken.token)
+      .catch((e) => {
+        const reason = 'udp bind failed: ' + this.messageOf(e);
+        if (this.effectiveMode() === 'udp') this.announceUdpRequiredFailure(reason);
+        else this.markDegraded(reason);
+      });
+  }
+
+  /**
+   * The relay refused a join (room full, room limit of the plan). The client is
+   * already "in" that room locally, so undo it rather than leave a silent room.
+   */
+  private handleJoinRefused(room: string, reason: string): void {
+    const error = new Error(`Could not join room '${room}': ${reason}`);
+    if (room !== this.currentRoom) {
+      this.raiseError(error);
+      return;
+    }
+    this.exitRoom(true).then(() => this.raiseError(error), () => this.raiseError(error));
   }
 
   // ── Private: Binary Packet Parsing ───────────────────────────────
@@ -953,7 +1039,14 @@ export class VoiceClient {
         break;
       case 'transport':
         if (ev.transport) {
+          const lostUdp = this.transportName === 'udp' && ev.transport !== 'udp';
           this.transportName = ev.transport;
+          if (lostUdp && this.nativeStarted && this.currentRoom !== null) {
+            // The path was working and died (network change): ask for one fresh
+            // attempt. If that fails, the relay's next renewed token tries again.
+            this.udpBoundTarget = null;
+            this.sendText('{"type":"udp_token_refresh"}');
+          }
           if (ev.transport === 'udp' && this._degradedReason !== null) {
             // A data plane that came up after a failure is no longer degraded.
             this._degradedReason = null;
@@ -1079,26 +1172,35 @@ export class VoiceClient {
   private handleClose(code: number, reason: string): void {
     // Close codes 1008 / 4001 indicate auth failure
     if (code === 1008 || code === 4001) {
-      this.listener?.onAuthFailed?.(reason || 'Authentication failed');
-      this.config.autoReconnect = false;
+      this.refuseKey(reason || 'Authentication failed');
     }
   }
 
-  private handleDisconnect(): void {
-    const wasConnected = this._state >= VoiceClientState.Connected;
+  private refuseKey(reason: string): void {
+    this.mayReconnect = false;
+    this.listener?.onAuthFailed?.(reason);
+  }
 
-    // Save state for reconnect restoration
-    this.prevRoom = this.currentRoom;
-    this.prevMicEnabled = this.micEnabled;
+  private handleDisconnect(): void {
+    const wasLive = this.isConnected;
+    const wasRetrying = this._state === VoiceClientState.Reconnecting;
+
+    // A failed attempt has no room of its own: keep the one to go back to.
+    if (this.currentRoom !== null) {
+      this.prevRoom = this.currentRoom;
+      this.prevMicEnabled = this.micEnabled;
+    }
 
     this.cleanup();
 
-    if (!wasConnected) return;
-
-    this.setState(VoiceClientState.Disconnected);
-    this.listener?.onDisconnected?.();
+    if (wasLive) {
+      this.setState(VoiceClientState.Disconnected);
+      this.listener?.onDisconnected?.();
+    }
 
     if (
+      (wasLive || wasRetrying) &&
+      this.mayReconnect &&
       this.config.autoReconnect &&
       this.reconnectAttempts < this.config.maxReconnectAttempts
     ) {
@@ -1107,12 +1209,16 @@ export class VoiceClient {
       this.listener?.onReconnecting?.(this.reconnectAttempts);
 
       this.reconnectTimer = setTimeout(() => {
-        // The reconnect socket may fail; surface it instead of rejecting unobserved.
-        this.connect().catch((e) => {
-          this.raiseError(e instanceof Error ? e : new Error(String(e)));
-        });
+        this.reconnectTimer = null;
+        // A failure is already reported, and retried, by the socket handlers.
+        this.openSocket().catch(() => undefined);
       }, this.config.reconnectDelayMs);
+      return;
     }
+
+    this.prevRoom = null;
+    this.prevMicEnabled = false;
+    this.setState(VoiceClientState.Disconnected);
   }
 
   // ── Private: Send Helpers ────────────────────────────────────────
@@ -1178,15 +1284,18 @@ export class VoiceClient {
     }
 
     if (this.ws !== null) {
+      const ws = this.ws;
+      this.ws = null; // first, so that its close event is recognised as stale
       try {
-        this.ws.close(1000, 'bye');
+        ws.close(1000, 'bye');
       } catch {
         // ignore
       }
-      this.ws = null;
     }
 
     this.v2Active = false;
+    this.transportName = 'websocket';
+    this.udpToken = null; // the next connection brings its own
     this.lastStatsSentMs = 0;
     this.currentRoom = null;
   }
@@ -1233,10 +1342,15 @@ export class VoiceClient {
    * transmitting something else.
    */
   private applyRoomCodec(codec: string): void {
-    if (codec === this.negotiatedCodec && this.v2Active) return;
+    // Every joined room starts a native session with the preferred codec, so it
+    // has to be told again even when the room codec is the one we already know.
+    const nativeStale = this.nativeStarted && this.nativeCodec !== codec;
+    if (codec === this.negotiatedCodec && !nativeStale) return;
+    const changed = codec !== this.negotiatedCodec;
     this.negotiatedCodec = codec;
-    this.listener?.onCodecChanged?.(codec);
-    if (this.nativeStarted && this.native !== null) {
+    if (changed) this.listener?.onCodecChanged?.(codec);
+    if (nativeStale && this.native !== null) {
+      this.nativeCodec = codec;
       this.native.setRoomCodec(codec).catch((e) =>
         this.markDegraded('codec apply failed: ' + this.messageOf(e)));
     }
