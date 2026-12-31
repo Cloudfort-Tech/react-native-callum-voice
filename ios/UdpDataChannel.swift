@@ -26,6 +26,9 @@ final class UdpDataChannelIOS {
     /// smaller than the frame loses its tail, and the tail of a PCM frame is audio.
     private static let maxDatagramBytes = CallumProtocol.maxPacketBytes
     private static let keepaliveInterval: TimeInterval = 10
+    private static let handshakeResend: TimeInterval = 0.7
+    /// Every ping is answered; this long without any datagram means the path is gone.
+    private static let silenceLimit: TimeInterval = 25
 
     weak var listener: Listener?
     private(set) var isBound = false
@@ -42,6 +45,8 @@ final class UdpDataChannelIOS {
     private var port: UInt16 = 0
     private var acknowledged = false
     private var closed = false
+    private var failed = false
+    private var lastReceived = Date()
 
     /// Bind, authenticate, and start receiving. Returns false when the server
     /// never answers the handshake, which lets the caller keep voice flowing
@@ -90,9 +95,16 @@ final class UdpDataChannelIOS {
         }
 
         receiveNext()
-        send(CallumProtocol.encodeHandshake(roomId: room, peerId: peer, json: json))
+        // A single datagram can be lost, so it is repeated until it is answered.
+        let packet = CallumProtocol.encodeHandshake(roomId: room, peerId: peer, json: json)
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !closed && !failed && Date() < deadline {
+            send(packet)
+            let wait = min(Self.handshakeResend, max(0, deadline.timeIntervalSinceNow))
+            if ackSemaphore.wait(timeout: .now() + wait) == .success { break }
+        }
 
-        if ackSemaphore.wait(timeout: .now() + timeoutSeconds) == .timedOut || !acknowledged {
+        if !acknowledged {
             isBound = false
             fail("udp handshake timed out")
             return false
@@ -102,6 +114,10 @@ final class UdpDataChannelIOS {
         timer.schedule(deadline: .now() + Self.keepaliveInterval, repeating: Self.keepaliveInterval)
         timer.setEventHandler { [weak self] in
             guard let self = self, self.isBound, !self.closed else { return }
+            if Date().timeIntervalSince(self.lastReceived) > Self.silenceLimit {
+                self.fail("udp went silent")
+                return
+            }
             self.sendPing()
         }
         timer.resume()
@@ -116,6 +132,7 @@ final class UdpDataChannelIOS {
                 if !self.closed { self.fail("udp receive failed: \(error.localizedDescription)") }
                 return
             }
+            self.lastReceived = Date()
             if let content = content, let pkt = CallumProtocol.tryDecode(content) {
                 self.handle(pkt)
             }
@@ -184,7 +201,7 @@ final class UdpDataChannelIOS {
 
     func sendSpatial(x: Float, y: Float, z: Float, gain: Float) {
         guard isBound else { return }
-        let json = "{\"x\":\(trim(x, 4)),\"y\":\(trim(y, 4)),\"z\":\(trim(z, 4)),\"gain\":\(trim(gain, 3))}"
+        let json = "{\"x\":\(Self.trim(x, 4)),\"y\":\(Self.trim(y, 4)),\"z\":\(Self.trim(z, 4)),\"gain\":\(Self.trim(gain, 3))}"
         send(CallumProtocol.encodeSpatial(roomId: room, peerId: peer, json: json))
     }
 
@@ -199,6 +216,9 @@ final class UdpDataChannelIOS {
 
     private func fail(_ reason: String) {
         isBound = false
+        // One failure is one report, and a channel closed on purpose has not failed.
+        if failed || closed { return }
+        failed = true
         listener?.onFailed(reason: reason)
     }
 
@@ -226,11 +246,11 @@ final class UdpDataChannelIOS {
     func close() {
         let wasBound = isBound
         isBound = false
-        closed = true
         if wasBound {
             // Best effort farewell so the relay frees the session immediately.
             send(CallumProtocol.encodeBye(roomId: room, peerId: peer))
         }
+        closed = true
         keepalive?.cancel()
         keepalive = nil
         connection?.cancel()

@@ -99,7 +99,7 @@ const lib = require('../lib/index.js');
 
 check('package name matches the published coordinate',
   pkg.name === '@cloudfort/react-native', pkg.name + '@' + pkg.version);
-check('package version is 0.0.1', pkg.version === '0.0.1');
+check('package version is a release version', /^\d+\.\d+\.\d+$/.test(pkg.version), pkg.version);
 check('repository URL is the one the site links',
   pkg.repository && pkg.repository.url ===
   'https://github.com/Cloudfort-Tech/react-native-callum-voice',

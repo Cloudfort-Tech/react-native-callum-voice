@@ -76,7 +76,12 @@ class CallumVoiceModule(reactContext: ReactApplicationContext) :
     private val sendLock = Any()
 
     private var encoder: OpusCodec.Encoder? = null
+    @Volatile
     private var udp: UdpDataChannel? = null
+
+    /** The channel the current room uses, from the start of its handshake. */
+    @Volatile
+    private var udpWanted: UdpDataChannel? = null
 
     private var peerId: String = ""
     private var room: String = ""
@@ -245,6 +250,7 @@ class CallumVoiceModule(reactContext: ReactApplicationContext) :
             return
         }
 
+        udpWanted = channel
         channel.setListener(object : UdpDataChannel.Listener {
             override fun onAudio(peerId: String, seq: Long, frame: ByteArray) {
                 handleAudioPayload(peerId, seq, frame)
@@ -260,23 +266,26 @@ class CallumVoiceModule(reactContext: ReactApplicationContext) :
             }
 
             override fun onAcknowledged(codec: String, peers: List<String>) {
+                if (udpWanted !== channel) return // its room was left during the handshake
                 configureRoom(codec)
                 emitTransport("udp")
             }
 
             override fun onFailed(reason: String) {
+                if (udpWanted !== channel) return
                 emitDegraded("udp: $reason")
                 emitTransport("websocket")
             }
         })
 
         val codec = codecName()
+        val targetRoom = room
         Thread({
             val ok = channel.bind(
-                host, port, token, room, peerId, codec, frameMs, spatialEnabled,
+                host, port, token, targetRoom, peerId, codec, frameMs, spatialEnabled,
                 udpTimeoutSeconds.coerceAtLeast(1) * 1000L,
             )
-            if (ok) {
+            if (ok && udpWanted === channel) {
                 udp = channel
             } else {
                 channel.close()
@@ -689,6 +698,7 @@ class CallumVoiceModule(reactContext: ReactApplicationContext) :
     // ── Teardown ────────────────────────────────────────────────────
 
     private fun closeUdp() {
+        udpWanted = null
         val existing = udp
         udp = null
         existing?.close()
