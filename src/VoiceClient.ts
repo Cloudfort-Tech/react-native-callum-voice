@@ -171,7 +171,11 @@ export class VoiceClient {
   private _state: VoiceClientState = VoiceClientState.Disconnected;
   private currentRoom: string | null = null;
   private micEnabled = false;
-  private speakerEnabled = false;
+  // Both native engines route a new call to the loudspeaker unless the host asks for the
+  // earpiece (Android: AudioTrack preference; iOS: .defaultToSpeaker), so the client starts in
+  // that state. A false default made isSpeakerEnabled() contradict what the user hears and the
+  // first toggleSpeaker() tap change nothing audible.
+  private speakerEnabled = true;
   private reconnectAttempts = 0;
   private prevRoom: string | null = null;
   private prevMicEnabled = false;
@@ -785,7 +789,11 @@ export class VoiceClient {
         const codec = json['codec'];
         if (typeof codec === 'string') this.applyRoomCodec(codec);
         const peers = json['peers'];
-        if (Array.isArray(peers)) {
+        // join_ack echoes the room it answers; an ack about a room this client
+        // already left must not repopulate the roster. hello_ack has no room field.
+        const echoedRoom = json['room'];
+        if (Array.isArray(peers) && this.currentRoom !== null &&
+            (typeof echoedRoom !== 'string' || echoedRoom === this.currentRoom)) {
           for (const p of peers) {
             if (typeof p === 'string' && p !== this.config.peerId && !this.peers.has(p)) {
               this.peers.set(p, createPeerState(p));

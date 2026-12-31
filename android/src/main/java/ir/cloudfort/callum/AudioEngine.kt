@@ -149,6 +149,13 @@ class AudioEngine(
     private var volume = 1.0f
 
     /**
+     * Loudspeaker preference, applied when the track exists. Null means the host has not
+     * chosen: Android routes MODE_IN_COMMUNICATION to the earpiece, which a phone lying on a
+     * table reports as "no audio comes back", so the default resolves to the loudspeaker.
+     */
+    private var speakerPreferred: Boolean? = null
+
+    /**
      * Platform pre-processing on the capture path. Whether each effect exists at
      * all is a device property, so the applied state is readable rather than
      * assumed: VOICE_COMMUNICATION asks for the call profile, and
@@ -364,6 +371,10 @@ class AudioEngine(
                 if (target > 0) {
                     am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0)
                 }
+                // The output device is chosen on the track itself, so it only works once the
+                // track exists: a setSpeakerphoneOn() issued before the room was joined used to
+                // be dropped, and MODE_IN_COMMUNICATION then keeps the earpiece.
+                applyOutputRouting(am)
             }
         } catch (ignored: Exception) {
         }
@@ -378,22 +389,25 @@ class AudioEngine(
         // Stereo interleaved: two shorts per frame, which is what carries a
         // peer's left/right spatial gains to the ear that should hear them.
         val mixBuffer = ShortArray(MIX_SAMPLES * 2)
-        var warmupFrames = JITTER_FRAMES * 4 // ~320ms
+        // Jitter pre-buffer, in samples: PeerRing.available() counts mono samples, so the
+        // threshold this replaces was written in frames and opened on 16 samples (0.33 ms)
+        // instead of 80 ms of audio — no jitter cover at all.
+        var warmupSamples = FRAME_SAMPLES * JITTER_FRAMES
 
         try {
             while (playbackRunning) {
                 mixBuffer.fill(0)
                 var hasData = false
 
-                if (warmupFrames > 0) {
+                if (warmupSamples > 0) {
                     var totalAvailable = 0
                     for (ring in peerQueues.values) totalAvailable += ring.available()
-                    if (totalAvailable < warmupFrames) {
+                    if (totalAvailable < warmupSamples) {
                         player?.write(mixBuffer, 0, mixBuffer.size)
                         Thread.sleep(10)
                         continue
                     }
-                    warmupFrames = 0
+                    warmupSamples = 0
                 }
 
                 for (ring in peerQueues.values) {
@@ -466,32 +480,55 @@ class AudioEngine(
 
     /** Switch audio output between earpiece and loudspeaker. */
     fun setSpeakerphoneOn(on: Boolean) {
+        // Remembered even before a track exists: startPlayback applies the stored choice, so a
+        // route picked while connecting is not silently dropped.
+        speakerPreferred = on
         try {
             val am = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             am.mode = AudioManager.MODE_IN_COMMUNICATION
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && player != null) {
-                var targetDevice: AudioDeviceInfo? = null
-                for (dev in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-                    if (on && dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                        targetDevice = dev
-                        break
-                    }
-                    if (!on && dev.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
-                        targetDevice = dev
-                        break
-                    }
-                }
-                targetDevice?.let {
-                    val ok = player!!.setPreferredDevice(it)
-                    Log.d(TAG, "setPreferredDevice type=${it.type} result=$ok")
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = on
-            }
+            applyOutputRouting(am)
         } catch (e: Exception) {
             errorListener?.onError("SetSpeakerphone failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Which route a new AudioTrack is aimed at: the loudspeaker until the host asks for the
+     * earpiece. A phone nobody holds to its ear reads an earpiece route as "no audio comes
+     * back", so the speaker is the default and the choice is queryable without a track.
+     */
+    fun preferSpeaker(): Boolean = speakerPreferred ?: true
+
+    /**
+     * Aim the live AudioTrack at the loudspeaker or the earpiece.
+     *
+     * [AudioManager.setSpeakerphoneOn] is kept as the pre-API-23 fallback only: on a modern
+     * device it recreates the AudioTrack, which drops this preference and the buffered audio
+     * with it.
+     */
+    private fun applyOutputRouting(am: AudioManager) {
+        val speaker = preferSpeaker()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && player != null) {
+            var targetDevice: AudioDeviceInfo? = null
+            for (dev in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                if (speaker && dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    targetDevice = dev
+                    break
+                }
+                if (!speaker && dev.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                    targetDevice = dev
+                    break
+                }
+            }
+            if (targetDevice != null) {
+                val ok = player!!.setPreferredDevice(targetDevice)
+                Log.d(TAG, "setPreferredDevice type=${targetDevice.type} result=$ok")
+            } else {
+                Log.d(TAG, "No output device found for speaker=$speaker")
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = speaker
         }
     }
 

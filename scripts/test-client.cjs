@@ -241,6 +241,41 @@ check('named export CallumClient is a class',
       c[1] === 'callem.cloudfort.ir' && c[2] === 27017),
     autoClient.udpEndpoint);
 
+  // (2b) The relay pushes its credential at connect, while the app has not
+  // joined any room yet — and it does not push another for half its TTL, so a
+  // client that drops that push stays on the WebSocket plane for the whole call.
+  const bindsBeforeEarly = bindCalls();
+  const earlyClient = new lib.CallumClient('vc_live_KEY');
+  await earlyClient.connect();
+  lastSocket().onmessage({ data: udpTokenMsg('tk-early', 'callem.cloudfort.ir', 27021) });
+  check('a token pushed before the room does not bind without a session',
+    bindCalls() === bindsBeforeEarly, 'binds=' + (bindCalls() - bindsBeforeEarly));
+  await earlyClient.joinRoom('early-token-room');
+  check('the connect-time credential binds once the room has a session',
+    bindCalls() === bindsBeforeEarly + 1 &&
+    nativeCalls.some((c) => c[0] === 'setUdpTarget' && c[3] === 'tk-early' && c[2] === 27021),
+    earlyClient.udpEndpoint);
+
+  // (2c) The handshake answer names the peers already in the room. Without it a
+  // late joiner sees an empty call until somebody happens to speak.
+  const rosterClient = new lib.CallumClient('vc_live_KEY');
+  const joined = [];
+  rosterClient.on('peer-joined', (peerId) => joined.push(peerId));
+  await rosterClient.joinRoom('roster-room');
+  lastSocket().onmessage({ data: JSON.stringify({
+    type: 'hello_ack', proto: 2, codec: 'opus',
+    peers: [rosterClient.config.peerId, 'web-C'],
+  }) });
+  check('ack peers that never spoke are still listed',
+    joined.length === 1 && joined[0] === 'web-C', JSON.stringify(joined));
+
+  joined.length = 0;
+  lastSocket().onmessage({ data: JSON.stringify({
+    type: 'join_ack', proto: 2, codec: 'opus', room: 'a-room-left', peers: ['web-D'],
+  }) });
+  check('an ack for a room already left adds no peers', joined.length === 0,
+    JSON.stringify(joined));
+
   // (3) udp mode + overrides: the pinned endpoint beats the advertised one, and
   // while no UDP channel is up, audio frames never go out over the socket.
   const pinnedClient = new lib.CallumClient('vc_live_KEY', {
@@ -296,6 +331,17 @@ check('named export CallumClient is a class',
     badOverride.host === 'advertised.host' && badOverride.port === 27015 &&
     badOverride.invalidHostOverride && badOverride.invalidPortOverride,
     JSON.stringify(badOverride));
+
+  // (6) audibility: a mobile call that lands on the earpiece reads as "nothing comes back",
+  // and both native engines default to the loudspeaker (Android AudioTrack preference, iOS
+  // .defaultToSpeaker). The client state has to agree, or the first toggle does nothing audible.
+  const audioClient = new lib.CallumClient('k');
+  check('a fresh call reports the loudspeaker it is actually routed to',
+    audioClient.isSpeakerEnabled === true, String(audioClient.isSpeakerEnabled));
+  check('the first toggleSpeaker really moves the route to the earpiece',
+    audioClient.toggleSpeaker() === false);
+  check('toggling back returns to the audible default',
+    audioClient.toggleSpeaker() === true);
 
   client.on('peer-speaking', () => {});
   client.dispose();

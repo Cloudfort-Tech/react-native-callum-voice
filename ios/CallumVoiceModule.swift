@@ -116,7 +116,7 @@ class CallumVoiceModule: RCTEventEmitter {
     private var playerNode: AVAudioPlayerNode?
     private var stereoFormat: AVAudioFormat?
     private var playbackMixTimer: DispatchSourceTimer?
-    private var warmupChunks = 8 // ~320ms before the first real mix
+    private var warmupSamples = 0 // mono samples still needed before the first real mix
     private var peerRings = [String: PeerRing]()
     private var peerRingsLock = NSLock()
 
@@ -512,7 +512,7 @@ class CallumVoiceModule: RCTEventEmitter {
         playbackEngine = engine
         playerNode = player
         stereoFormat = format
-        warmupChunks = 8
+        warmupSamples = mixChunkFrames * 2 // 80 ms, the same cover the Android engine gives
 
         let timer = DispatchSource.makeTimerSource(queue: ioQueue)
         timer.schedule(deadline: .now() + housekeepingInterval / 2, repeating: 0.04) // 40ms mix cadence
@@ -526,15 +526,15 @@ class CallumVoiceModule: RCTEventEmitter {
     private func mixTick() {
         guard let player = playerNode, let format = stereoFormat else { return }
 
-        if warmupChunks > 0 {
+        if warmupSamples > 0 {
             var total = 0
             peerRingsLock.lock()
             for ring in peerRings.values { total += ring.available() }
             peerRingsLock.unlock()
-            if total < mixChunkFrames {
+            if total < warmupSamples {
                 return // silence is the player's own gap fill during warmup
             }
-            warmupChunks = 0
+            warmupSamples = 0
         }
 
         var interleaved = [Float](repeating: 0, count: mixChunkFrames * 2)
